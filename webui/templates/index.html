@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>kick-miner</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <link rel="stylesheet" href="/static/styles.css?v=1.2.1">
+</head>
+<body class="dark-mode">
+    <div class="container">
+        <header>
+            <div class="header-top">
+                <h1>⛏️ kick-miner</h1>
+                <div class="header-controls">
+                    <label for="language" class="language-selector">
+                        <span data-i18n="header.language">语言:</span>
+                        <select id="language">
+                            <option value="zh">中文</option>
+                            <option value="en">English</option>
+                        </select>
+                    </label>
+                </div>
+            </div>
+            <div class="status-bar">
+                {% if farmer_running and farmer_action == 'farming' %}
+                <span id="status-text" class="status-running">● 运行中</span>
+                {% elif farmer_running %}
+                <span id="status-text" class="status-running">● 等待中</span>
+                {% else %}
+                <span id="status-text" class="status-stopped">● 已停止</span>
+                {% endif %}
+                <span id="auto-mode-badge" class="mode-badge" title="Game priority">🎮 <span id="games-badge-text">All games</span></span>
+                {% if current_streamer %}
+                <span id="connection-indicator" class="connected watching">● {{ current_streamer }}</span>
+                {% elif farmer_running %}
+                <span id="connection-indicator" class="waiting">⏳ 等待中</span>
+                {% else %}
+                <span id="connection-indicator" class="disconnected">● 已停止</span>
+                {% endif %}
+            </div>
+        </header>
+
+        <!-- Tabs -->
+        <nav class="tabs">
+            <button class="tab-button active" data-tab="main" data-i18n="tabs.main">主页</button>
+            <button class="tab-button" data-tab="inventory" data-i18n="tabs.inventory">活动</button>
+            <button class="tab-button" data-tab="settings" data-i18n="tabs.settings">设置</button>
+            <button class="tab-button" data-tab="help" data-i18n="tabs.help">帮助</button>
+        </nav>
+
+        <!-- ===================== Main Tab ===================== -->
+        <div id="main-tab" class="tab-content active">
+            <div class="main-grid">
+                <!-- Cookie Status -->
+                <section class="panel cookie-panel">
+                    <h2 data-i18n="main.cookies.title">Cookie 状态</h2>
+                    <div id="cookie-status" class="cookie-status"></div>
+                    <div class="cookie-actions">
+                        <button id="btn-refresh-campaigns" class="action-button primary"
+                                data-i18n="main.cookies.refresh">刷新活动</button>
+                    </div>
+                </section>
+
+                <!-- Current Drop Progress -->
+                <section class="panel progress-panel">
+                    <h2 data-i18n="main.progress.title">当前进度</h2>
+                    <div id="progress-container">
+                        <div id="no-drop-message" data-i18n="main.progress.no_drop">暂无活跃的 Drop</div>
+                        <div id="drop-info" style="display:none;">
+                            <div class="drop-name" id="drop-name"></div>
+                            <div class="drop-game" id="drop-game"></div>
+                            <div class="progress-bar">
+                                <div class="progress-fill" id="progress-fill"></div>
+                            </div>
+                            <div class="progress-text" id="progress-text"></div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Console Output -->
+                <section class="panel console-panel">
+                    <h2 data-i18n="main.console.title">日志</h2>
+                    <div id="console-output" class="console-output"></div>
+                </section>
+
+                <!-- Channels -->
+                <section class="panel channels-panel">
+                    <h2 data-i18n="main.channels.title">频道</h2>
+                    <div id="channels-list" class="channels-list"></div>
+                </section>
+            </div>
+        </div>
+
+        <!-- ===================== Inventory Tab ===================== -->
+        <div id="inventory-tab" class="tab-content">
+            <div class="inventory-filters">
+                <div class="filter-controls">
+                    <div class="filter-checkboxes">
+                        <label class="filter-checkbox">
+                            <input type="checkbox" id="filter-active" checked />
+                            <span data-i18n="inv.filters.active">进行中</span>
+                        </label>
+                        <label class="filter-checkbox">
+                            <input type="checkbox" id="filter-upcoming" checked />
+                            <span data-i18n="inv.filters.upcoming">即将开始</span>
+                        </label>
+                        <label class="filter-checkbox">
+                            <input type="checkbox" id="filter-expired" />
+                            <span data-i18n="inv.filters.expired">已过期</span>
+                        </label>
+                        <label class="filter-checkbox">
+                            <input type="checkbox" id="filter-finished" />
+                            <span data-i18n="inv.filters.finished">已完成</span>
+                        </label>
+                    </div>
+                    <div class="filter-search">
+                        <div class="game-dropdown-container">
+                            <div class="game-tags-display" id="selected-game-tags"></div>
+                            <input type="text" id="inventory-game-search"
+                                   data-i18n-ph="inv.filters.search"
+                                   placeholder="输入分类名称搜索..."
+                                   autocomplete="off" />
+                            <div class="game-dropdown-list" id="game-dropdown-list"></div>
+                        </div>
+                        <button id="clear-filters-btn" class="small-btn"
+                                data-i18n="inv.filters.clear">清除筛选</button>
+                    </div>
+                </div>
+            </div>
+            <div class="inventory-grid" id="inventory-grid">
+                <p class="empty-message" data-i18n="inv.empty">暂无活动数据...</p>
+            </div>
+        </div>
+
+        <!-- ===================== Settings Tab ===================== -->
+        <div id="settings-tab" class="tab-content">
+            <div class="settings-container">
+                <section class="settings-section">
+                    <h2 data-i18n="set.general.title">通用</h2>
+                    <div class="setting-row">
+                        <label>
+                            <input type="checkbox" id="dark-mode" checked />
+                            <span data-i18n="set.general.dark_mode">暗色模式</span>
+                        </label>
+                    </div>
+                    <div class="setting-row">
+                        <label>
+                            <input type="checkbox" id="auto-claim" checked />
+                            <span data-i18n="set.general.auto_claim">Claim rewards automatically</span>
+                        </label>
+                    </div>
+                </section>
+
+                <section class="settings-section">
+                    <h2 data-i18n="set.games.title">Game priority</h2>
+                    <p class="help-text" data-i18n="set.games.help">Games are farmed from top to bottom. Leave the list empty to farm every game.</p>
+                    <div class="priority-add-row">
+                        <input type="text" id="priority-game-input" list="priority-game-options" maxlength="100"
+                               data-i18n-ph="set.games.placeholder" placeholder="Game name, e.g. Rust" />
+                        <datalist id="priority-game-options"></datalist>
+                        <button id="priority-game-add" class="action-button" data-i18n="set.games.add">Add</button>
+                    </div>
+                    <ol id="priority-game-list" class="priority-list"></ol>
+                    <div class="strategy-options">
+                        <label class="strategy-option">
+                            <input type="radio" name="priority_mode" value="only" checked />
+                            <div class="strategy-info">
+                                <strong data-i18n="set.games.only">Only games in the list</strong>
+                                <small data-i18n="set.games.only_desc">Other games are never farmed</small>
+                            </div>
+                        </label>
+                        <label class="strategy-option">
+                            <input type="radio" name="priority_mode" value="first" />
+                            <div class="strategy-info">
+                                <strong data-i18n="set.games.first">List first, then any game</strong>
+                                <small data-i18n="set.games.first_desc">When nothing from the list is live, other games are farmed</small>
+                            </div>
+                        </label>
+                    </div>
+                </section>
+
+                <section class="settings-section">
+                    <h2 data-i18n="set.general.proxy">代理设置</h2>
+                    <p class="help-text" data-i18n="set.general.proxy_help">HTTP 代理地址 (例: http://192.168.1.1:7890)</p>
+                    <div class="proxy-row">
+                        <input type="text" id="proxy-input" placeholder="http://host:port" />
+                        <button id="proxy-save-btn" class="action-button" data-i18n="set.actions.save">保存设置</button>
+                        <button id="proxy-test-btn" class="action-button secondary" data-i18n="set.actions.test_proxy">测试代理</button>
+                    </div>
+                    <div id="proxy-test-result" class="verify-result" style="display: none;"></div>
+                </section>
+
+                <section class="settings-section">
+                    <h2 data-i18n="set.actions.title">操作</h2>
+                    <div class="settings-actions">
+                        <button id="start-btn" class="action-button primary"
+                                data-i18n="set.actions.start">启动挖掘</button>
+                        <button id="stop-btn" class="action-button"
+                                data-i18n="set.actions.stop">停止挖掘</button>
+                        <button id="reload-btn" class="action-button"
+                                data-i18n="set.actions.reload">重新加载</button>
+                    </div>
+                </section>
+            </div>
+        </div>
+
+        <!-- ===================== Help Tab ===================== -->
+        <div id="help-tab" class="tab-content">
+            <div class="help-content">
+                <h2 data-i18n="help.about.title">About Kick Miner</h2>
+                <p data-i18n="help.about.text">本应用自动挖掘 Kick 平台的限时 Drop 奖励，无需下载直播流数据。</p>
+
+                <h3 data-i18n="help.howto.title">使用方法</h3>
+                <ol>
+                    <li data-i18n="help.howto.step1">将 Kick 的 session_token 放入 cookies.txt 文件</li>
+                    <li data-i18n="help.howto.step2">启动容器，挖掘器会自动开始运行</li>
+                    <li data-i18n="help.howto.step3">在「活动」标签页查看所有可用活动</li>
+                    <li data-i18n="help.howto.step4">在「设置」中配置挖矿策略和代理</li>
+                    <li data-i18n="help.howto.step5">在「主页」和「活动」标签页监控进度</li>
+                </ol>
+
+                <h3 data-i18n="help.features.title">功能特性</h3>
+                <ul>
+                    <li data-i18n="help.features.f1">智能优先级 - Team 掉宝优先，General 自动跟进</li>
+                    <li data-i18n="help.features.f2">支持 HTTP 代理</li>
+                    <li data-i18n="help.features.f3">同时跟踪多个频道</li>
+                    <li data-i18n="help.features.f4">自动频道切换</li>
+                    <li data-i18n="help.features.f5">实时进度追踪</li>
+                    <li data-i18n="help.features.f6">一键领取奖励</li>
+                </ul>
+
+                <h3 data-i18n="help.notes.title">注意事项</h3>
+                <ul>
+                    <li data-i18n="help.notes.n1">挖掘期间请勿在同一账号上观看直播</li>
+                    <li data-i18n="help.notes.n2">请妥善保管 cookies.txt 和 settings.json 文件</li>
+                </ul>
+            </div>
+        </div>
+
+        <!-- Footer -->
+        <footer class="footer">
+            <div class="footer-content">
+                <div class="footer-version">
+                    <span id="footer-version-text">Version: <span id="current-version">Loading...</span></span>
+                    <span id="footer-update-indicator" style="display: none;" class="update-indicator">
+                        <a href="#" id="footer-update-link" target="_blank" title="Click to download update">
+                            ⚠ Update Available: <span id="latest-version"></span>
+                        </a>
+                    </span>
+                </div>
+                <div class="footer-links">
+                    <a href="https://github.com/Ab-code520/kick-miner-pro" target="_blank" rel="noopener">Based on kick-miner-pro</a>
+                </div>
+            </div>
+        </footer>
+    </div>
+    <script src="/static/app.js?v=1.2.1"></script>
+</body>
+</html>
