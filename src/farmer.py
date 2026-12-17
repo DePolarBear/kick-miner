@@ -85,6 +85,11 @@ def _group_by_game_priority(campaigns, games, mode):
     return groups
 
 
+def _priority_snapshot(games, mode):
+    """Comparable form of the priority settings (to notice when the user changes them)."""
+    return (tuple(g.lower() for g in games), mode)
+
+
 def _describe_priority(games, mode):
     if not games:
         return "all games"
@@ -314,10 +319,12 @@ class Farmer:
         """Sleep that wakes up early when the farmer is stopped."""
         end = time.time() + seconds
         while not state.stop_signal:
+            if state.consume_wake():
+                break
             left = end - time.time()
             if left <= 0:
                 break
-            await asyncio.sleep(min(5, left))
+            await asyncio.sleep(min(2, left))
 
     async def _cancel_task(self, task):
         if task:
@@ -359,8 +366,36 @@ class Farmer:
             if target:
                 target["game_rank"] = rank
                 target["game_label"] = label
+                target["priority"] = _priority_snapshot(games, mode)
                 return target
         return None
+
+    async def _manual_target(self, username):
+        """Target for a channel picked with the SWITCH button, if it is live."""
+        try:
+            data, category = await self._live_channel(username)
+        except Exception:
+            data, category = None, None
+        if not data:
+            state.log(f"Can't switch to {username}: channel is offline")
+            return None
+        state.log(f"Switching to {username} ({category or 'unknown game'}) - manual")
+        return {"username": username, "channel_id": data.get("id"), "campaign_name": "Manual switch",
+                "game": category, "manual": True, "game_rank": 0}
+
+    async def _farm_with_helpers(self, target, cookies):
+        """Watch one stream with the claim checker and the monitor running alongside."""
+        state.clear_switch()
+        self._last_idle_message = None
+        self._claim_task = asyncio.create_task(self._claim_checker(cookies))
+        monitor_task = asyncio.create_task(self._monitor_target(target, cookies))
+        try:
+            await self._farm_stream(target, cookies)
+        finally:
+            await self._cancel_task(self._claim_task)
+            self._claim_task = None
+            await self._cancel_task(monitor_task)
+            state.clear_switch()
 
     async def run(self):
         # Guard against double-start with async lock
@@ -384,7 +419,6 @@ class Farmer:
             self.client.cookie_header = cookie_header
             state.log("Loaded browser cookies for direct authentication.")
 
-        monitor_task = None
         try:
             while not state.stop_signal:
                 try:
@@ -395,6 +429,14 @@ class Farmer:
                         continue
 
                     games, mode = _priority_settings(self._get_settings(max_age=0))
+
+                    manual = state.pop_manual_target()
+                    if manual:
+                        target = await self._manual_target(manual)
+                        if target:
+                            await self._farm_with_helpers(target, cookies)
+                            continue
+
                     active_with_work, progress_data = await self._work_campaigns(cookies)
                     if not active_with_work:
                         await self._idle(f"No active campaigns with unclaimed rewards. Checking every {IDLE_RETRY_SECONDS // 60} min...")
@@ -410,18 +452,7 @@ class Farmer:
                         await self._idle(f"No suitable live streams right now. Checking every {IDLE_RETRY_SECONDS // 60} min...")
                         continue
 
-                    state.clear_switch()
-                    self._last_idle_message = None
-                    self._claim_task = asyncio.create_task(self._claim_checker(cookies))
-                    monitor_task = asyncio.create_task(self._monitor_target(target, cookies))
-                    try:
-                        await self._farm_stream(target, cookies)
-                    finally:
-                        await self._cancel_task(self._claim_task)
-                        self._claim_task = None
-                        await self._cancel_task(monitor_task)
-                        monitor_task = None
-                        state.clear_switch()
+                    await self._farm_with_helpers(target, cookies)
                 except Exception as e:
                     logger.exception("Error in farmer main loop iteration")
                     state.log(f"Iteration error: {e}, retrying in 60s...")
@@ -433,8 +464,7 @@ class Farmer:
             self.is_running = False
             if self._claim_task:
                 self._claim_task.cancel()
-            if monitor_task:
-                monitor_task.cancel()
+            state.set_streamer(None)
             state.log("Farmer stopped.")
 
     async def _monitor_target(self, target, cookies):
@@ -448,12 +478,21 @@ class Farmer:
                     return
 
                 games, mode = _priority_settings(self._get_settings())
+                manual = target.get("manual", False)
+
+                if not manual and target.get("priority") and target["priority"] != _priority_snapshot(games, mode):
+                    state.request_switch("game priority changed")
+                    return
 
                 info = await _run_sync(self.client.get_channel_info, username)
                 if info is not None:
+                    state.update_channel(username, live=bool(info.get("livestream_id")),
+                                         game=info.get("category"), viewers=info.get("viewers"))
                     if not info.get("livestream_id"):
                         state.request_switch(f"{username} went offline")
                         return
+                    if manual:
+                        continue
                     category = (info.get("category") or "").lower()
                     if games and mode == "only" and category and category not in {g.lower() for g in games}:
                         state.request_switch(f"{username} is no longer streaming a game from your list")
@@ -489,13 +528,17 @@ class Farmer:
             logger.error(f"Failed to fetch campaigns: {e}")
         return []
 
-    async def _live_channel(self, username):
-        """Return (channel_data, category_name) if the channel is live, else (None, None)."""
+    async def _live_channel(self, username, campaign=None):
+        """Return (channel_data, category_name) if the channel is live, else (None, None).
+        Every check is also recorded in the channel table shown in the UI."""
         data = await _run_sync(self.client._request, f"https://kick.com/api/v2/channels/{username}")
         if not data or not data.get("livestream"):
+            state.update_channel(username, live=False, campaign=campaign)
             return None, None
-        cats = data["livestream"].get("categories") or []
+        live = data["livestream"]
+        cats = live.get("categories") or []
         category = cats[0].get("name") if cats and isinstance(cats[0], dict) else None
+        state.update_channel(username, live=True, game=category, viewers=live.get("viewer_count"), campaign=campaign)
         return data, category
 
     async def _find_target_smart(self, campaigns, cookies, progress_data=None,
@@ -511,13 +554,14 @@ class Farmer:
         if check_priority_list:
             for username in state.get_priorities():
                 try:
-                    data, category = await self._live_channel(username)
+                    data, category = await self._live_channel(username, campaign="Priority channel")
                     if not data:
                         continue
                     if allowed_games is not None and (category or "").lower() not in allowed_games:
                         continue
                     log(f"Priority channel {username} is live ({category or 'unknown game'})")
-                    return {"username": username, "channel_id": data.get("id"), "campaign_name": "Priority channel"}
+                    return {"username": username, "channel_id": data.get("id"),
+                            "campaign_name": "Priority channel", "game": category}
                 except Exception:
                     pass
 
@@ -531,14 +575,15 @@ class Farmer:
             game = _game_name(entry["campaign"]).lower()
             for username in entry["channels"]:
                 try:
-                    data, category = await self._live_channel(username)
+                    data, category = await self._live_channel(username, campaign=entry["name"])
                     if not data:
                         continue
                     if category and game and category.lower() != game:
                         continue
                     log(f"Found campaign streamer: {username} (live) -> {entry['name']}")
                     return {"username": username, "channel_id": data.get("id"),
-                            "campaign_name": entry["name"], "is_campaign_channel": True}
+                            "campaign_name": entry["name"], "campaign_id": entry["campaign"].get("id"),
+                            "game": _game_name(entry["campaign"]), "is_campaign_channel": True}
                 except Exception:
                     continue
 
@@ -552,7 +597,11 @@ class Farmer:
             target = await _run_sync(self.client.get_random_stream, cat_id)
             if target:
                 target["campaign_name"] = entry["name"]
+                target["campaign_id"] = entry["campaign"].get("id")
+                target["game"] = cat.get("name")
                 target["is_campaign_channel"] = False
+                state.update_channel(target["username"], live=True, game=cat.get("name"),
+                                     viewers=target.get("viewers"), campaign=entry["name"])
                 return target
         return None
 
@@ -562,7 +611,10 @@ class Farmer:
 
         campaign_name = target.get("campaign_name", "Unknown")
         state.log(f"Farming: {username}" + (" [Campaign]" if is_campaign else " [Fallback]"))
-        state.set_streamer(username, "Campaign" if is_campaign else "Fallback", campaign_name)
+        channel_type = "Manual" if target.get("manual") else ("Campaign" if is_campaign else "Fallback")
+        state.set_streamer(username, channel_type, campaign_name, target.get("campaign_id"), target.get("game"))
+        state.update_channel(username, live=True, game=target.get("game"),
+                             campaign=None if target.get("manual") else campaign_name)
 
         # Get channel info including livestream_id
         channel_info = await _run_sync(self.client.get_channel_info, username)

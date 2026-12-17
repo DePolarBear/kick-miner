@@ -19,6 +19,8 @@ Based on [kick-miner-pro](https://github.com/Ab-code520/kick-miner-pro) by Ab-co
   to a higher-priority game as soon as one is available (checked every 5 minutes).
 - Automatic claiming, then moves on to the next campaign.
 - Inventory view with progress of every campaign.
+- Web UI in the style of Twitch Drops Miner: status, campaign progress, log, channel
+  table with manual **Switch**, priority channels, cookie import from the browser.
 - No video traffic - only small API requests and a viewer websocket.
 
 ## Quick start (Docker)
@@ -56,7 +58,8 @@ Kick has no public login API for drops, so the miner uses your existing browser 
 2. Export the kick.com cookies in Netscape format, e.g. with
    [Get cookies.txt LOCALLY](https://github.com/kairi003/Get-cookies.txt-LOCALLY)
    (export **only the current site**, not all cookies).
-3. Save the file as `data/cookies.txt` next to `compose.yaml` and restart the container.
+3. In the web UI: **Main → Import cookies**, then choose the file or paste its content.
+   (Alternatively save it as `data/cookies.txt` and restart the container.)
 
 Treat `cookies.txt` like a password - anyone with it can use your Kick account.
 Logging out of kick.com in that browser invalidates the session.

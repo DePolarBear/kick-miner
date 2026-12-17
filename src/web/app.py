@@ -15,7 +15,7 @@ from src.cookies import get_token_string, cookies_exist
 from src.client import BASE_HEADERS
 
 SETTINGS_FILE = str(config.DATA_DIR / "settings.json")
-APP_VERSION = "1.1.0"
+APP_VERSION = "2.0.0"
 # Same browser User-Agent as the miner itself, so inventory requests don't stand out
 BROWSER_USER_AGENT = BASE_HEADERS["User-Agent"]
 
@@ -89,6 +89,15 @@ def _kick_api(method, path, token, body=None):
                 conn.close()
             except Exception:
                 pass
+
+
+def _write_private(path, text):
+    """Write a secret file readable only by its owner."""
+    path.write_text(text)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def load_settings():
@@ -213,28 +222,53 @@ def create_app():
 
     @app.route("/api/status")
     def api_status():
-        if farmer.is_running and state.current_streamer:
-            action = "Farming"
-            status = "RUNNING"
-        elif farmer.is_running:
-            action = "Waiting"
-            status = "RUNNING"
+        running = farmer.is_running
+        if running and state.current_streamer:
+            action, status = "Farming", "RUNNING"
+        elif running:
+            action, status = "Waiting", "RUNNING"
         else:
-            action = "Idle"
-            status = "STOPPED"
+            action, status = "Idle", "STOPPED"
+        games = load_settings().get("priority_games", [])
         return jsonify({
             "authenticated": _cookies_exist(),
             "streamers": state.get_priorities(),
             "farmer": {
                 "status": status,
-                "logs": state.get_logs(50),
+                "logs": state.get_logs(100),
                 "current_streamer": state.current_streamer,
                 "current_action": action,
                 "network_error": state.network_error,
                 "campaign": state.current_campaign,
+                "campaign_id": state.current_campaign_id,
+                "game": state.current_game,
+                "channel_type": state.channel_type,
             },
+            "channels": state.get_channels(),
             "priorities": state.get_priorities(),
+            "priority_games": games,
         })
+
+    @app.route("/api/switch", methods=["POST"])
+    def api_switch():
+        """Watch a specific channel now (SWITCH button in the channel table)."""
+        import re
+        data = request.get_json(force=True, silent=True) or {}
+        username = str(data.get("username", "")).strip()
+        if not re.match(r'^[a-zA-Z0-9_-]{1,50}$', username):
+            return jsonify({"error": "Invalid channel name"}), 400
+        if not farmer.is_running:
+            return jsonify({"error": "Start mining first"}), 409
+        state.set_manual_target(username)
+        state.request_switch(f"switching to {username} (manual)")
+        state.request_wake()
+        return jsonify({"ok": True})
+
+    @app.route("/api/refresh", methods=["POST"])
+    def api_refresh():
+        """Make the farmer check campaigns again right now instead of waiting."""
+        state.request_wake()
+        return jsonify({"ok": True, "running": farmer.is_running})
 
     @app.route("/api/select", methods=["POST"])
     def api_select():
@@ -262,20 +296,70 @@ def create_app():
 
     @app.route("/api/save_cookies", methods=["POST"])
     def api_save_cookies():
-        data = request.get_json(force=True)
-        content = data.get("content", "{}")
+        """Import kick.com cookies pasted or uploaded in the UI.
+
+        Accepts the Netscape cookies.txt format (browser extension export) or
+        JSON like {"session_token": "..."}. Only kick.com cookies are kept.
+        """
+        from src.cookies import parse_netscape_text, load_cookie_header
+        data = request.get_json(force=True, silent=True) or {}
+        content = data.get("content", "")
+        if not isinstance(content, str) or not content.strip():
+            return jsonify({"error": "Nothing to import"}), 400
+        if len(content) > 256 * 1024:
+            return jsonify({"error": "File is too large"}), 400
+
+        txt_file = config.DATA_DIR / "cookies.txt"
+        json_file = config.COOKIES_FILE
+        stripped = content.strip()
         try:
-            parsed = json.loads(content)
-            if not parsed.get("session_token"):
-                return jsonify({"error": "Missing session_token in cookies"}), 400
-            config.COOKIES_FILE.write_text(content)
-            if not farmer.is_running:
-                run_async(farmer.run())
-            return jsonify({"ok": True})
+            if stripped.startswith("{"):
+                parsed = json.loads(stripped)
+                token = parsed.get("session_token") if isinstance(parsed, dict) else None
+                if not token:
+                    return jsonify({"error": "No session_token in this JSON"}), 400
+                _write_private(json_file, json.dumps({"session_token": token}))
+                if txt_file.exists():
+                    txt_file.unlink()
+            else:
+                cookies, token = parse_netscape_text(stripped)
+                if not token:
+                    return jsonify({"error": "No kick.com session_token found. Export cookies while logged in to kick.com."}), 400
+                lines = ["# Netscape HTTP Cookie File"] + [
+                    l for l in stripped.splitlines()
+                    if l.strip() and not l.startswith("#") and "kick.com" in l.split("\t")[0]
+                ]
+                _write_private(txt_file, "\n".join(lines) + "\n")
+                if json_file.exists():
+                    json_file.unlink()
         except json.JSONDecodeError:
             return jsonify({"error": "Invalid JSON"}), 400
         except Exception:
-            return jsonify({"error": "Failed to save cookies"}), 400
+            logging.exception("Cookie import failed")
+            return jsonify({"error": "Failed to save cookies"}), 500
+
+        farmer.client.cookie_header = load_cookie_header()
+        if not farmer.is_running:
+            run_async(farmer.run())
+        else:
+            state.request_wake()
+        state.log("New login cookies imported.")
+        return jsonify({"ok": True})
+
+    @app.route("/api/logout", methods=["POST"])
+    def api_logout():
+        """Forget the saved Kick session on this server and stop mining."""
+        for f in (config.DATA_DIR / "cookies.txt", config.COOKIES_FILE):
+            try:
+                if f.exists():
+                    f.unlink()
+            except Exception:
+                pass
+        farmer.client.cookie_header = None
+        if farmer.is_running:
+            state.request_stop()
+        state.log("Logged out: saved cookies removed.")
+        return jsonify({"ok": True})
 
     @app.route("/api/set_priority", methods=["POST"])
     def api_set_priority():
@@ -300,7 +384,7 @@ def create_app():
     def api_campaigns():
         token = _read_session_token()
         if not token:
-            return jsonify({"error": "No session_token found"}), 401
+            return jsonify({"error": "Not logged in - import your Kick cookies first (Main tab)"}), 401
 
         try:
             c_status, c_data = _kick_api("GET", "/api/v1/drops/campaigns", token)
@@ -451,6 +535,7 @@ def create_app():
         if not isinstance(data, dict):
             return jsonify({"error": "Invalid settings payload"}), 400
         current = load_settings()
+        before = dict(current)
         for key in DEFAULT_SETTINGS:
             if key in data:
                 ok, value = _clean_settings_value(key, data[key])
@@ -458,10 +543,17 @@ def create_app():
                     return jsonify({"error": f"Invalid value for {key}"}), 400
                 current[key] = value
         current.pop("mining_strategy", None)  # old, non-functional setting
+        priority_changed = any(k in data for k in ("priority_games", "priority_mode")) and (
+            before.get("priority_games") != current.get("priority_games")
+            or before.get("priority_mode") != current.get("priority_mode"))
         try:
             save_settings(current)
         except Exception as e:
             return jsonify({"error": f"Failed to save settings: {e}"}), 500
+        if priority_changed and farmer.is_running:
+            if state.current_streamer and state.channel_type != "Manual":
+                state.request_switch("game priority changed")
+            state.request_wake()
         return jsonify({"ok": True, "settings": current})
 
     @app.route("/api/test_proxy", methods=["POST"])

@@ -1,6 +1,7 @@
 import json
 import logging
 import threading
+import time
 from datetime import datetime, timezone
 
 from src import config
@@ -28,7 +29,13 @@ class AppState:
         self.farming = False
         self.current_streamer = None
         self.current_campaign = None
+        self.current_campaign_id = None
+        self.current_game = None
         self.channel_type = None
+        # username -> {"live", "game", "viewers", "campaign", "checked"}
+        self.channels = {}
+        self._manual_target = None
+        self._wake_event = threading.Event()
         self.logs = []
         self.priorities = []
         self.campaigns = []
@@ -57,12 +64,55 @@ class AppState:
         logger.info(msg)
         self._schedule_save()
 
-    def set_streamer(self, name, channel_type=None, campaign_name=None):
+    def set_streamer(self, name, channel_type=None, campaign_name=None, campaign_id=None, game=None):
         with self._lock:
             self.current_streamer = name
             self.current_campaign = campaign_name
+            self.current_campaign_id = campaign_id
+            self.current_game = game
             self.channel_type = channel_type
         self._schedule_save()
+
+    # ── Channel table shown in the UI ─────────────────────────────
+    def update_channel(self, username, **fields):
+        if not username:
+            return
+        with self._lock:
+            entry = self.channels.setdefault(username, {"live": False, "game": None, "viewers": None, "campaign": None})
+            for k, v in fields.items():
+                if v is not None or k == "live":
+                    entry[k] = v
+            entry["checked"] = time.time()
+            # keep the table small: forget channels not seen for 30 minutes
+            cutoff = time.time() - 1800
+            for name in [n for n, e in self.channels.items() if e.get("checked", 0) < cutoff and n != self.current_streamer]:
+                del self.channels[name]
+
+    def get_channels(self):
+        with self._lock:
+            rows = [{"username": n, **e, "watching": n == self.current_streamer} for n, e in self.channels.items()]
+        rows.sort(key=lambda r: (not r["watching"], not r["live"], -(r.get("viewers") or 0), r["username"].lower()))
+        return rows[:50]
+
+    # ── Manual channel switch from the UI ─────────────────────────
+    def set_manual_target(self, username):
+        with self._lock:
+            self._manual_target = username
+
+    def pop_manual_target(self):
+        with self._lock:
+            name, self._manual_target = self._manual_target, None
+            return name
+
+    # ── Wake the farmer from its idle wait (Refresh button) ───────
+    def request_wake(self):
+        self._wake_event.set()
+
+    def consume_wake(self):
+        if self._wake_event.is_set():
+            self._wake_event.clear()
+            return True
+        return False
 
     def add_priority(self, name: str):
         with self._lock:

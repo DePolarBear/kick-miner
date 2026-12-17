@@ -117,7 +117,8 @@ class KickClient:
                         username = ch.get("slug")
                         channel_id = ch.get("id")
                         if username and channel_id:
-                            return {"username": username, "channel_id": channel_id}
+                            return {"username": username, "channel_id": channel_id,
+                                    "viewers": s.get("viewer_count") or s.get("viewers")}
         except Exception as e:
             logger.error(f"Failed to get random stream: {e}")
         return None
@@ -151,6 +152,7 @@ class KickClient:
                     "livestream_id": livestream.get("id") if livestream else None,
                     "username": data.get("slug", username),
                     "category": category,
+                    "viewers": livestream.get("viewer_count") if livestream else None,
                 }
         except Exception as e:
             logger.error(f"Failed to get channel info for {username}: {e}")

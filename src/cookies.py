@@ -33,6 +33,23 @@ def _parse_netscape_cookies(path):
     return cookies, session_token
 
 
+def parse_netscape_text(text):
+    """Parse cookies.txt content (string). Returns (kick_cookies, session_token)."""
+    cookies = {}
+    session_token = None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7 and "kick.com" in parts[0]:
+            name, value = parts[5], unquote(parts[6])
+            cookies[name] = value
+            if name == "session_token":
+                session_token = value
+    return cookies, session_token
+
+
 def load_session_token():
     """Load session_token from cookies.json or cookies.txt.
 
