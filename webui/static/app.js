@@ -76,6 +76,26 @@ function fmtDate(s) {
 }
 
 const lower = (s) => (s || '').toLowerCase();
+// "War Thunder", "warthunder" and "WAR-THUNDER" are the same game
+const norm = (s) => { const l = lower(s); return l.replace(/[^\p{L}\p{N}]+/gu, '') || l; };
+const sameGame = (a, b) => norm(a) === norm(b);
+
+// Kick's spelling of a game typed by the user, if a campaign for it is known
+function canonicalGame(name) {
+    const hit = ui.campaigns.find(c => sameGame(c.category?.name, name));
+    return hit ? hit.category.name : name;
+}
+function gameCampaignInfo(name) {
+    const camps = ui.campaigns.filter(c => sameGame(c.category?.name, name) && !campaignFinished(c));
+    const active = camps.filter(c => c.status === 'active').length;
+    const upcoming = camps.filter(c => c.status === 'upcoming').length;
+    if (!ui.campaigns.length) return { text: '', has: false };
+    if (!active && !upcoming) return { text: 'no Kick drops now', has: false };
+    const parts = [];
+    if (active) parts.push(`${active} active`);
+    if (upcoming) parts.push(`${upcoming} upcoming`);
+    return { text: parts.join(' · '), has: active > 0 };
+}
 
 // progress of one reward: per-reward progress if Kick sends it, else campaign minutes
 function rewardProgress(camp, r) {
@@ -91,7 +111,7 @@ function campaignFinished(camp) {
 function isMyGame(camp) {
     const games = ui.settings.priority_games || [];
     if (!games.length) return true;
-    return games.some(g => lower(g) === lower(camp.category?.name));
+    return games.some(g => sameGame(g, camp.category?.name));
 }
 
 // ==================== tabs ====================
@@ -155,9 +175,9 @@ function renderLog(lines) {
     box.innerHTML = '';
     for (const line of lines) {
         let cls = 'line';
-        if (/claimed|✓|logged in|imported/i.test(line)) cls += ' good';
-        else if (/error|failed|✗|can't|offline/i.test(line)) cls += ' bad';
-        else if (/switching/i.test(line)) cls += ' switch';
+        if (/claimed|✓|logged in|imported/i.test(line)) cls += ' log-good';
+        else if (/error|failed|✗|can't|offline/i.test(line)) cls += ' log-bad';
+        else if (/switching/i.test(line)) cls += ' log-switch';
         box.appendChild(el('div', { class: cls }, line));
     }
     if (ui.logStick) box.scrollTop = box.scrollHeight;
@@ -269,6 +289,7 @@ async function loadCampaigns() {
         renderInventory();
         renderProgress();
         updateGameOptions();
+        renderGameList();
         return ui.campaigns.length;
     } catch (e) {
         $('inventory-empty').textContent = 'Could not load campaigns: ' + e.message;
@@ -292,8 +313,8 @@ function renderInventory() {
         return show.expired;
     });
     // my games first (in priority order), then active before upcoming
-    const games = (ui.settings.priority_games || []).map(lower);
-    const rank = (c) => { const i = games.indexOf(lower(c.category?.name)); return i < 0 ? 999 : i; };
+    const games = (ui.settings.priority_games || []).map(norm);
+    const rank = (c) => { const i = games.indexOf(norm(c.category?.name)); return i < 0 ? 999 : i; };
     const order = { active: 0, upcoming: 1 };
     list.sort((a, b) => rank(a) - rank(b) || (order[a.status] ?? 2) - (order[b.status] ?? 2));
 
@@ -415,7 +436,10 @@ function renderGameList() {
     if (ui.selectedGame >= games.length) ui.selectedGame = games.length - 1;
     if (!games.length) ul.appendChild(el('li', { class: 'empty' }, 'Empty - every game is farmed'));
     games.forEach((g, i) => {
-        const li = el('li', { class: i === ui.selectedGame ? 'selected' : '' }, g);
+        const li = el('li', { class: i === ui.selectedGame ? 'selected' : '' });
+        li.appendChild(el('span', {}, g));
+        const info = gameCampaignInfo(g);
+        if (info.text) li.appendChild(el('span', { class: 'game-note' + (info.has ? ' has-drops' : '') }, info.text));
         li.addEventListener('click', () => { ui.selectedGame = i; renderGameList(); });
         ul.appendChild(li);
     });
@@ -428,16 +452,19 @@ function renderGameList() {
 }
 
 function addGame() {
-    const name = $('game-input').value.trim();
-    if (!name) { toast('Type a game name first', 'err'); return; }
+    const typed = $('game-input').value.trim();
+    if (!typed) { toast('Type a game name first', 'err'); return; }
+    const name = canonicalGame(typed);
     const games = ui.settings.priority_games || [];
-    if (games.some(g => lower(g) === lower(name))) { toast(`${name} is already in the list`, 'err'); return; }
+    if (games.some(g => sameGame(g, name))) { toast(`${name} is already in the list`, 'err'); return; }
+    const info = gameCampaignInfo(name);
     withBusy($('btn-game-add'), async () => {
         await saveSettings({ priority_games: [...games, name] });
         $('game-input').value = '';
         ui.selectedGame = games.length;
         renderGameList();
-    }, `${name} added - the miner switches if needed`);
+    }, info.has || !ui.campaigns.length ? `${name} added - the miner switches if needed`
+        : `${name} added, but Kick has no drop campaign for it right now`);
 }
 $('btn-game-add').addEventListener('click', addGame);
 $('game-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addGame(); } });

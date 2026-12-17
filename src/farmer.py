@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import logging
 import os
 import time
@@ -39,6 +40,12 @@ IDLE_RETRY_SECONDS = 300
 MONITOR_INTERVAL_SECONDS = 300
 
 
+def _norm_game(name):
+    """Comparable game name: "War Thunder", "warthunder" and "WAR-THUNDER" are equal."""
+    low = (name or "").lower()
+    return re.sub(r"[\W_]+", "", low) or low
+
+
 def _game_name(campaign):
     """Category (game) name of a campaign, e.g. "Rust"."""
     return ((campaign.get("category") or {}).get("name") or "").strip()
@@ -72,14 +79,14 @@ def _group_by_game_priority(campaigns, games, mode):
     """
     if not games:
         return [(0, "All games", list(campaigns))] if campaigns else []
-    wanted = [g.lower() for g in games]
+    wanted = [_norm_game(g) for g in games]
     groups = []
     for rank, game in enumerate(games):
-        members = [c for c in campaigns if _game_name(c).lower() == wanted[rank]]
+        members = [c for c in campaigns if _norm_game(_game_name(c)) == wanted[rank]]
         if members:
             groups.append((rank, game, members))
     if mode == "first":
-        rest = [c for c in campaigns if _game_name(c).lower() not in wanted]
+        rest = [c for c in campaigns if _norm_game(_game_name(c)) not in wanted]
         if rest:
             groups.append((len(games), "Other games", rest))
     return groups
@@ -87,7 +94,7 @@ def _group_by_game_priority(campaigns, games, mode):
 
 def _priority_snapshot(games, mode):
     """Comparable form of the priority settings (to notice when the user changes them)."""
-    return (tuple(g.lower() for g in games), mode)
+    return (tuple(_norm_game(g) for g in games), mode)
 
 
 def _describe_priority(games, mode):
@@ -353,7 +360,7 @@ class Farmer:
         max_rank: only consider groups with a rank lower than this (used to look
         for something better than what we are watching now).
         """
-        allowed = {g.lower() for g in games} if games and mode == "only" else None
+        allowed = {_norm_game(g) for g in games} if games and mode == "only" else None
         for idx, (rank, label, group) in enumerate(groups):
             if max_rank is not None and rank >= max_rank:
                 break
@@ -493,8 +500,8 @@ class Farmer:
                         return
                     if manual:
                         continue
-                    category = (info.get("category") or "").lower()
-                    if games and mode == "only" and category and category not in {g.lower() for g in games}:
+                    category = _norm_game(info.get("category"))
+                    if games and mode == "only" and category and category not in {_norm_game(g) for g in games}:
                         state.request_switch(f"{username} is no longer streaming a game from your list")
                         return
 
@@ -557,7 +564,7 @@ class Farmer:
                     data, category = await self._live_channel(username, campaign="Priority channel")
                     if not data:
                         continue
-                    if allowed_games is not None and (category or "").lower() not in allowed_games:
+                    if allowed_games is not None and _norm_game(category) not in allowed_games:
                         continue
                     log(f"Priority channel {username} is live ({category or 'unknown game'})")
                     return {"username": username, "channel_id": data.get("id"),
@@ -572,13 +579,13 @@ class Farmer:
 
         # 3. Streamers from streamer-specific (Team) campaigns, if they stream that game
         for entry in specific:
-            game = _game_name(entry["campaign"]).lower()
+            game = _norm_game(_game_name(entry["campaign"]))
             for username in entry["channels"]:
                 try:
                     data, category = await self._live_channel(username, campaign=entry["name"])
                     if not data:
                         continue
-                    if category and game and category.lower() != game:
+                    if category and game and _norm_game(category) != game:
                         continue
                     log(f"Found campaign streamer: {username} (live) -> {entry['name']}")
                     return {"username": username, "channel_id": data.get("id"),
@@ -610,8 +617,9 @@ class Farmer:
         is_campaign = target.get("is_campaign_channel", False)
 
         campaign_name = target.get("campaign_name", "Unknown")
-        state.log(f"Farming: {username}" + (" [Campaign]" if is_campaign else " [Fallback]"))
         channel_type = "Manual" if target.get("manual") else ("Campaign" if is_campaign else "Fallback")
+        label = {"Manual": "manual switch", "Campaign": "campaign streamer", "Fallback": "any stream of the game"}[channel_type]
+        state.log(f"Farming: {username} [{label}]")
         state.set_streamer(username, channel_type, campaign_name, target.get("campaign_id"), target.get("game"))
         state.update_channel(username, live=True, game=target.get("game"),
                              campaign=None if target.get("manual") else campaign_name)

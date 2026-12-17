@@ -15,7 +15,7 @@ from src.cookies import get_token_string, cookies_exist
 from src.client import BASE_HEADERS
 
 SETTINGS_FILE = str(config.DATA_DIR / "settings.json")
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 # Same browser User-Agent as the miner itself, so inventory requests don't stand out
 BROWSER_USER_AGENT = BASE_HEADERS["User-Agent"]
 
@@ -31,6 +31,12 @@ DEFAULT_SETTINGS = {
 }
 
 
+def _norm_name(name):
+    import re
+    low = (name or "").lower()
+    return re.sub(r"[\W_]+", "", low) or low
+
+
 def _clean_settings_value(key, value):
     """Validate a setting coming from the web UI. Returns (ok, cleaned_value)."""
     if key == "priority_games":
@@ -40,7 +46,7 @@ def _clean_settings_value(key, value):
         for g in value:
             if isinstance(g, str):
                 g = g.strip()[:100]
-                if g and g.lower() not in (c.lower() for c in cleaned):
+                if g and _norm_name(g) not in (_norm_name(c) for c in cleaned):
                     cleaned.append(g)
         return True, cleaned[:50]
     if key == "priority_mode":
