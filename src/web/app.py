@@ -1,5 +1,7 @@
 import threading
+import time
 import asyncio
+from collections import OrderedDict
 import json
 import logging
 import os
@@ -15,7 +17,7 @@ from src.cookies import get_token_string, cookies_exist
 from src.client import BASE_HEADERS
 
 SETTINGS_FILE = str(config.DATA_DIR / "settings.json")
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.1.0"
 # Same browser User-Agent as the miner itself, so inventory requests don't stand out
 BROWSER_USER_AGENT = BASE_HEADERS["User-Agent"]
 
@@ -95,6 +97,73 @@ def _kick_api(method, path, token, body=None):
                 conn.close()
             except Exception:
                 pass
+
+
+# ── Kick images ──────────────────────────────────────────────────
+# The drops API gives reward images as host-relative paths such as
+# "drops/reward-image/xyz.png"; they live on ext.cdn.kick.com.
+KICK_ASSET_BASE = "https://ext.cdn.kick.com/"
+KICK_IMAGE_HOSTS = {"ext.cdn.kick.com", "files.kick.com", "ext.kick.com", "images.kick.com", "static.kick.com"}
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_image_cache = OrderedDict()   # url -> (status, content_type, bytes, stored_at)
+_image_lock = threading.Lock()
+_image_session = None
+
+
+def _abs_kick_image(path):
+    path = (path or "").strip() if isinstance(path, str) else ""
+    if not path or path.startswith(("http://", "https://")):
+        return path
+    return KICK_ASSET_BASE + path.lstrip("/")
+
+
+def _fetch_image(url):
+    """Return (status, content_type, bytes). Cached: images 1 day, failures 10 min."""
+    global _image_session
+    now = time.time()
+    with _image_lock:
+        hit = _image_cache.get(url)
+        if hit and now - hit[3] < (86400 if hit[0] == 200 else 600):
+            _image_cache.move_to_end(url)
+            return hit[0], hit[1], hit[2]
+
+    headers = {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Referer": "https://kick.com/",
+        "Origin": "https://kick.com",
+    }
+    status, ctype, data = 502, "image/png", b""
+    try:
+        with _image_lock:  # the TLS client is not used from several threads at once
+            if _image_session is None:
+                import tls_client
+                _image_session = tls_client.Session(client_identifier="chrome_120", random_tls_extension_order=True)
+            resp = _image_session.get(url, headers=headers, timeout_seconds=10)
+        status = resp.status_code
+        ctype = (resp.headers or {}).get("Content-Type") or (resp.headers or {}).get("content-type") or "image/png"
+        data = resp.content or b""
+    except ImportError:
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+        conn = http.client.HTTPSConnection(parsed.hostname, context=_ssl_ctx, timeout=10)
+        try:
+            conn.request("GET", parsed.path + (f"?{parsed.query}" if parsed.query else ""), headers=headers)
+            r = conn.getresponse()
+            status, ctype, data = r.status, r.getheader("content-type", "image/png"), r.read(_MAX_IMAGE_BYTES + 1)
+        finally:
+            conn.close()
+    except Exception as e:
+        logging.debug(f"Image fetch failed for {url}: {e}")
+        status = 502
+
+    if status == 200 and (len(data) > _MAX_IMAGE_BYTES or not str(ctype).startswith("image/")):
+        status, data = 415, b""
+    with _image_lock:
+        _image_cache[url] = (status, ctype, data if status == 200 else b"", now)
+        while len(_image_cache) > 300:
+            _image_cache.popitem(last=False)
+    return status, ctype, data
 
 
 def _write_private(path, text):
@@ -428,7 +497,7 @@ def create_app():
                         break
                 rewards.append({
                     "id": rid, "name": r.get("name", ""),
-                    "image_url": r.get("image_url", r.get("image", "")),
+                    "image_url": _abs_kick_image(r.get("image_url") or r.get("imageUrl") or r.get("image") or r.get("icon")),
                     "required_units": r.get("required_units", r.get("amount", 0)),
                     "claimed": claimed, "progress": r_progress,
                 })
@@ -440,7 +509,8 @@ def create_app():
 
             merged.append({
                 "id": cid, "name": camp.get("name", ""), "status": camp.get("status", ""),
-                "category": {"image_url": cat.get("image_url", cat.get("image", "")), "name": cat.get("name", "")},
+                "category": {"image_url": _abs_kick_image(cat.get("image_url") or cat.get("image") or cat.get("banner")),
+                             "name": cat.get("name", "")},
                 "organization": {"name": org.get("name", ""), "logo_url": org.get("logo_url", org.get("logo", ""))},
                 "rewards": rewards,
                 "total_drops": len(rewards),
@@ -477,59 +547,26 @@ def create_app():
 
     @app.route("/api/image_proxy")
     def api_image_proxy():
-        MAX_IMAGE_SIZE = 10 * 1024 * 1024  # 10MB limit
+        """Serve Kick images (game covers, reward pictures) to the browser.
 
-        url = request.args.get("url", "")
-        if not url or not url.startswith("https://"):
-            return "", 400
-
+        Kick's CDN refuses plain hotlinks, so images are fetched here with the
+        same browser-like TLS client as the miner and kept in a small cache.
+        """
         from urllib.parse import urlparse
+        url = request.args.get("url", "")
+        if not url.startswith("https://"):
+            return "", 400
         parsed = urlparse(url)
-
-        # Validate URL structure
-        if parsed.username or parsed.password:
-            return "", 403  # Block URLs with user info
-        if parsed.port and parsed.port != 443:
-            return "", 403  # Only allow standard HTTPS port
-
-        host = parsed.hostname
-        if host not in ("files.kick.com", "ext.kick.com", "images.kick.com", "static.kick.com"):
+        if parsed.username or parsed.password or (parsed.port and parsed.port != 443):
+            return "", 403
+        if parsed.hostname not in KICK_IMAGE_HOSTS:
             return "", 403
 
-        # Build path with query parameters
-        path = parsed.path
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
-
-        conn = None
-        try:
-            conn = http.client.HTTPSConnection(host, context=_ssl_ctx, timeout=10)
-            conn.request("GET", path, headers={
-                "User-Agent": "Mozilla/5.0", "Referer": "https://kick.com/", "Accept": "image/*,*/*",
-            })
-            resp = conn.getresponse()
-            if resp.status != 200:
-                return "", resp.status
-
-            # Read with size limit
-            content_length = resp.getheader("Content-Length")
-            if content_length and int(content_length) > MAX_IMAGE_SIZE:
-                return "", 413  # Payload Too Large
-
-            data = resp.read(MAX_IMAGE_SIZE + 1)
-            if len(data) > MAX_IMAGE_SIZE:
-                return "", 413
-
-            return Response(data, content_type=resp.getheader("content-type", "image/png"),
-                            headers={"Cache-Control": "public, max-age=86400"})
-        except Exception:
-            return "", 502
-        finally:
-            if conn:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+        status, content_type, data = _fetch_image(url)
+        if status != 200:
+            return "", status
+        return Response(data, content_type=content_type,
+                        headers={"Cache-Control": "public, max-age=604800"})
 
     @app.route("/api/settings")
     def api_settings():

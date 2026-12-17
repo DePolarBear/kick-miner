@@ -60,7 +60,20 @@ function imgUrl(url) {
     if (!url) return '';
     if (url.startsWith('/api/')) return url;
     if (url.startsWith('http')) return '/api/image_proxy?url=' + encodeURIComponent(url);
-    return '/api/image_proxy?url=' + encodeURIComponent('https://files.kick.com/' + url.replace(/^\//, ''));
+    // Kick gives reward images as paths like "drops/reward-image/x.png" on its CDN
+    return '/api/image_proxy?url=' + encodeURIComponent('https://ext.cdn.kick.com/' + url.replace(/^\//, ''));
+}
+
+// <img> that falls back to a placeholder when the picture can't be loaded
+const brokenImages = new Set();   // don't ask again for pictures Kick doesn't have
+function kickImage(url, cls, placeholder) {
+    const box = el('div', { class: cls });
+    const ph = () => { box.innerHTML = ''; box.appendChild(el('span', { class: 'img-ph' }, placeholder)); };
+    if (!url || brokenImages.has(url)) { ph(); return box; }
+    const img = el('img', { alt: '', loading: 'lazy', src: imgUrl(url) });
+    img.addEventListener('error', () => { brokenImages.add(url); ph(); });
+    box.appendChild(img);
+    return box;
 }
 
 function fmtMinutes(min) {
@@ -326,60 +339,59 @@ function renderInventory() {
 
 function campaignCard(c) {
     const card = el('div', { class: 'card camp' });
-    const head = el('div', { class: 'camp-head' });
-    const img = el('img', { alt: '', loading: 'lazy' });
-    if (c.category?.image_url) img.src = imgUrl(c.category.image_url);
-    head.appendChild(img);
-    const title = el('div', { class: 'camp-title' });
-    title.appendChild(el('div', { class: 'game' }, c.category?.name || 'Unknown game'));
-    title.appendChild(el('div', { class: 'name' }, c.name));
-    const dates = c.status === 'upcoming' ? `Starts ${fmtDate(c.starts_at)}` : `Ends ${fmtDate(c.ends_at)}`;
-    title.appendChild(el('div', { class: 'dates' }, dates));
-    head.appendChild(title);
-    const badges = el('div');
-    const st = campaignFinished(c) ? 'expired' : (['active', 'upcoming'].includes(c.status) ? c.status : 'expired');
-    badges.appendChild(el('span', { class: 'badge ' + st }, campaignFinished(c) ? 'finished' : (c.status || 'unknown')));
-    head.appendChild(badges);
-    card.appendChild(head);
+    const finished = campaignFinished(c);
 
-    const body = el('div', { class: 'camp-body' });
-    const meta = c.channels?.length
-        ? `Streamer drops: ${c.channels.slice(0, 6).join(', ')}${c.channels.length > 6 ? '...' : ''}`
-        : 'General drops - any stream of the game';
-    body.appendChild(el('div', { class: 'camp-meta' }, meta));
-    for (const r of c.rewards || []) body.appendChild(rewardRow(c, r));
-    card.appendChild(body);
+    // left: game cover + campaign info
+    const info = el('div', { class: 'camp-info' });
+    info.appendChild(kickImage(c.category?.image_url, 'camp-cover', '🎮'));
+    const text = el('div', { class: 'camp-text' });
+    text.appendChild(el('div', { class: 'game' }, c.category?.name || 'Unknown game'));
+    text.appendChild(el('div', { class: 'name' }, c.name));
+    const st = finished ? 'finished' : (['active', 'upcoming'].includes(c.status) ? c.status : 'expired');
+    const badges = el('div', { class: 'badges' });
+    badges.appendChild(el('span', { class: 'badge ' + (st === 'finished' ? 'expired' : st) }, st));
+    if (isMyGame(c) && (ui.settings.priority_games || []).length) badges.appendChild(el('span', { class: 'badge mine' }, 'my game'));
+    text.appendChild(badges);
+    if (c.starts_at && c.status === 'upcoming') text.appendChild(el('div', { class: 'dates' }, 'Starts ' + fmtDate(c.starts_at)));
+    if (c.ends_at) text.appendChild(el('div', { class: 'dates' }, 'Ends ' + fmtDate(c.ends_at)));
+    const claimed = (c.rewards || []).filter(r => r.claimed).length;
+    text.appendChild(el('div', { class: 'dates' }, `${claimed} / ${(c.rewards || []).length} claimed`));
+    text.appendChild(el('div', { class: 'camp-type' }, c.channels?.length
+        ? `Streamer drops: ${c.channels.slice(0, 5).join(', ')}${c.channels.length > 5 ? ', ...' : ''}`
+        : 'General drops - any stream of the game'));
+    info.appendChild(text);
+    card.appendChild(info);
+
+    // right: drops side by side
+    const drops = el('div', { class: 'camp-drops' });
+    for (const r of c.rewards || []) drops.appendChild(rewardTile(c, r));
+    card.appendChild(drops);
     return card;
 }
 
-function rewardRow(c, r) {
-    const row = el('div', { class: 'reward' });
-    const img = el('img', { alt: '', loading: 'lazy' });
-    if (r.image_url) img.src = imgUrl(r.image_url);
-    row.appendChild(img);
-    const info = el('div', { class: 'reward-info' });
-    info.appendChild(el('div', { class: 'reward-name' }, r.name || 'Reward'));
+function rewardTile(c, r) {
     const p = rewardProgress(c, r), req = r.required_units || 0;
-    const pct = req ? Math.min(100, Math.round(p / req * 100)) : 0;
+    const pct = r.claimed ? 100 : (req ? Math.min(100, Math.round(p / req * 100)) : 0);
+    const tile = el('div', { class: 'drop-tile' + (r.claimed ? ' claimed' : '') });
+    tile.appendChild(kickImage(r.image_url, 'drop-img', '🎁'));
+    tile.appendChild(el('div', { class: 'drop-name', title: r.name || '' }, r.name || 'Reward'));
     const bar = el('div', { class: 'bar small' });
-    const fill = el('div', { class: 'bar-fill' + (r.claimed || pct >= 100 ? ' done' : '') });
-    fill.style.width = (r.claimed ? 100 : pct) + '%';
+    const fill = el('div', { class: 'bar-fill' + (pct >= 100 ? ' done' : '') });
+    fill.style.width = pct + '%';
     bar.appendChild(fill);
-    info.appendChild(bar);
-    info.appendChild(el('div', { class: 'small' }, `${Math.min(p, req)} / ${req} min (${r.claimed ? 100 : pct}%)`));
-    row.appendChild(info);
-
+    tile.appendChild(bar);
+    tile.appendChild(el('div', { class: 'drop-min' }, `${Math.min(p, req)} / ${req} min · ${pct}%`));
     if (r.claimed) {
-        row.appendChild(el('span', { class: 'claimed-tag' }, '✓ Claimed'));
+        tile.appendChild(el('div', { class: 'claimed-tag' }, '✓ Claimed'));
     } else if (req && p >= req && c.status === 'active') {
-        const btn = el('button', { class: 'btn' }, 'Claim');
+        const btn = el('button', { class: 'btn btn-small' }, 'Claim');
         btn.addEventListener('click', () => withBusy(btn, async () => {
             await api('/api/claim', { campaign_id: c.id, reward_id: r.id });
             await loadCampaigns();
         }, `Claimed ${r.name || 'reward'}`));
-        row.appendChild(btn);
+        tile.appendChild(btn);
     }
-    return row;
+    return tile;
 }
 
 ['f-active', 'f-upcoming', 'f-expired', 'f-finished', 'f-mine'].forEach(id => $(id).addEventListener('change', renderInventory));

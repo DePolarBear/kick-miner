@@ -198,31 +198,47 @@ input[type="radio"] { accent-color: var(--primary); }
 .yes { color: var(--ok); }
 .no { color: var(--danger); }
 
-/* ---------- inventory ---------- */
+/* ---------- inventory: one wide row per campaign, drops side by side ---------- */
 .filter-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .filter-bar > b { margin-right: 10px; }
-.inventory-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; }
-.camp { padding: 0; overflow: hidden; margin: 0; }
-.camp-head { display: flex; gap: 14px; padding: 14px 16px; background: rgba(0,0,0,.12); align-items: center; }
-.camp-head img { width: 56px; height: 74px; object-fit: cover; border-radius: 3px; background: var(--inset); flex: none; }
-.camp-title { flex: 1; min-width: 0; }
-.camp-title .game { font-weight: 700; font-size: 16px; }
-.camp-title .name { color: var(--muted); font-size: 14px; }
-.camp-title .dates { color: var(--muted); font-size: 12px; margin-top: 4px; }
-.badge { font-size: 12px; padding: 2px 8px; border-radius: 10px; border: 1px solid; white-space: nowrap; }
+.inventory-grid { display: flex; flex-direction: column; gap: 14px; }
+.camp { display: grid; grid-template-columns: 330px 1fr; padding: 0; overflow: hidden; margin: 0; }
+.camp-info { display: flex; gap: 14px; padding: 16px; background: rgba(0,0,0,.14); border-right: 1px solid var(--card-border); }
+.camp-cover { width: 90px; height: 120px; flex: none; border-radius: 4px; overflow: hidden; background: var(--inset);
+              display: flex; align-items: center; justify-content: center; }
+.camp-cover img { width: 100%; height: 100%; object-fit: cover; }
+.camp-text { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.camp-text .game { font-weight: 700; font-size: 17px; }
+.camp-text .name { color: var(--text); font-size: 14px; }
+.camp-text .dates { color: var(--muted); font-size: 12px; }
+.camp-type { color: var(--muted); font-size: 12px; margin-top: 4px; }
+.badges { display: flex; gap: 6px; margin: 4px 0; flex-wrap: wrap; }
+.badge { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid; white-space: nowrap; }
 .badge.active { color: var(--ok); border-color: #2f6b47; }
 .badge.upcoming { color: #a78bfa; border-color: #5b4b8a; }
 .badge.expired { color: var(--muted); border-color: #59647a; }
-.badge.mine { color: var(--kick); border-color: #3c7a22; margin-left: 6px; }
-.camp-body { padding: 10px 16px 14px; }
-.camp-meta { color: var(--muted); font-size: 13px; margin-bottom: 8px; }
-.reward { display: flex; gap: 12px; align-items: center; padding: 8px 0; border-top: 1px solid #45506a; }
-.reward:first-child { border-top: 0; }
-.reward img { width: 44px; height: 44px; object-fit: contain; background: var(--inset); border-radius: 4px; flex: none; }
-.reward-info { flex: 1; min-width: 0; }
-.reward-name { font-weight: 600; font-size: 14px; }
-.reward-info .small { color: var(--muted); }
+.badge.mine { color: var(--kick); border-color: #3c7a22; }
+
+.camp-drops { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; padding: 16px; align-content: start; }
+.drop-tile { background: var(--inset); border: 1px solid transparent; border-radius: 6px; padding: 10px;
+             display: flex; flex-direction: column; align-items: center; text-align: center; gap: 4px; }
+.drop-tile.claimed { border-color: #2f6b47; }
+.drop-img { width: 96px; height: 96px; display: flex; align-items: center; justify-content: center; }
+.drop-img img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.drop-tile.claimed .drop-img img { opacity: .55; }
+.img-ph { font-size: 34px; opacity: .45; }
+.camp-cover .img-ph { font-size: 30px; }
+.drop-name { font-weight: 600; font-size: 13px; line-height: 1.25; min-height: 2.5em; overflow: hidden;
+             display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.drop-tile .bar { width: 100%; margin: 2px 0; }
+.drop-min { color: var(--muted); font-size: 12px; }
 .claimed-tag { color: var(--ok); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.btn-small { padding: 4px 12px; font-size: 12px; }
+
+@media (max-width: 900px) {
+    .camp { grid-template-columns: 1fr; }
+    .camp-info { border-right: 0; border-bottom: 1px solid var(--card-border); }
+}
 
 /* ---------- help ---------- */
 .help { max-width: 900px; }
