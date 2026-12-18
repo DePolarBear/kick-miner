@@ -1,6 +1,7 @@
 import asyncio
 import os
 import random
+import threading
 import time
 import logging
 import json
@@ -26,11 +27,23 @@ BASE_HEADERS = {
 }
 
 
+# Viewer websocket keep-alive cadence used by Kick's player
+# (same values as other open-source Kick miners observed).
+HANDSHAKE_EVERY = 15
+PING_EVERY = 30
+
+
 class KickClient:
+    VIEWER_WS_URL = "wss://websockets.kick.com/viewer/v1/connect?token={token}"
+
     def __init__(self, proxy=None):
         self.proxy = proxy
         self.headers = dict(BASE_HEADERS)
         self.cookie_header = None  # Full cookie header for direct auth
+        # One session for every Kick request; used from several threads, so guarded
+        self._lock = threading.Lock()
+        self._watch_interval = None
+        self._watch_interval_at = 0
         # 使用 tls_client 模拟 Chrome TLS 指纹
         self._init_session()
 
@@ -61,7 +74,8 @@ class KickClient:
             try:
                 if self.session:
                     # 使用 tls_client（带 TLS 指纹）
-                    resp = self.session.get(url, headers=headers, timeout_seconds=timeout)
+                    with self._lock:
+                        resp = self.session.get(url, headers=headers, timeout_seconds=timeout)
                     if resp.status_code == 200:
                         return resp.json()
                     if resp.status_code in (429, 502, 503, 504) and attempt < retries - 1:
@@ -101,6 +115,56 @@ class KickClient:
                 logger.error(f"Request failed after {retries} attempts: {e}")
                 raise
         return None
+
+    def post_json(self, url, body, extra_headers=None, timeout=10):
+        """POST JSON through the same client as every other Kick request.
+        Returns (status_code, parsed_json_or_None)."""
+        headers = dict(self.headers)
+        headers["Content-Type"] = "application/json"
+        if self.cookie_header and "kick.com" in url:
+            headers["Cookie"] = self.cookie_header
+        if extra_headers:
+            headers.update(extra_headers)
+        payload = json.dumps(body)
+        try:
+            if self.session:
+                with self._lock:
+                    resp = self.session.post(url, headers=headers, data=payload, timeout_seconds=timeout)
+                status, raw = resp.status_code, resp.text
+            else:
+                import http.client
+                import ssl
+                from urllib.parse import urlparse
+                parsed = urlparse(url)
+                conn = http.client.HTTPSConnection(parsed.hostname, context=ssl.create_default_context(), timeout=timeout)
+                try:
+                    conn.request("POST", parsed.path + (f"?{parsed.query}" if parsed.query else ""), body=payload, headers=headers)
+                    r = conn.getresponse()
+                    status, raw = r.status, r.read().decode("utf-8", errors="replace")
+                finally:
+                    conn.close()
+        except Exception as e:
+            logger.error(f"POST failed: {e}")
+            return 0, None
+        try:
+            return status, json.loads(raw) if raw else None
+        except ValueError:
+            return status, None
+
+    def get_watch_interval(self):
+        """How often Kick's own player sends the watch event, from Kick's public
+        settings (cached for an hour). Falls back to 60 s."""
+        if self._watch_interval and time.time() - self._watch_interval_at < 3600:
+            return self._watch_interval
+        interval = 60
+        try:
+            data = self._request("https://kick.com/api/internal/settings/global", retries=1)
+            sec = data["events"]["tracking.user.watch.livestream"]["interval"]
+            interval = int(min(300, max(30, float(sec))))
+        except Exception:
+            logger.debug("Watch interval not available, using 60 s")
+        self._watch_interval, self._watch_interval_at = interval, time.time()
+        return interval
 
     def get_random_stream(self, category_id):
         url = f"https://web.kick.com/api/v1/livestreams?limit=10&sort=viewer_count_desc&category_id={category_id}"
@@ -159,53 +223,43 @@ class KickClient:
         return None
 
     async def connect_ws(self, channel_id, token, username, livestream_id=None):
+        """Stay connected to the viewer websocket like Kick's player does:
+        channel_handshake every ~15 s, ping every ~30 s and the watch event at
+        the interval Kick publishes for its own player."""
         import websockets
         from src.state import state
 
-        # Use channel_id as fallback if livestream_id not provided
         if livestream_id is None:
             livestream_id = channel_id
+        interval = await asyncio.get_running_loop().run_in_executor(None, self.get_watch_interval)
 
-        ws_url = f"wss://websockets.kick.com/viewer/v1/connect?token={token}"
-        logger.info(f"Connecting to {username}'s stream (channel={channel_id}, livestream={livestream_id})...")
+        ws_url = self.VIEWER_WS_URL.format(token=token)
+        logger.info(f"Connecting to {username}'s stream (channel={channel_id}, livestream={livestream_id}, "
+                    f"watch event every {interval}s)...")
+        handshake = json.dumps({"type": "channel_handshake", "data": {"message": {"channelId": channel_id}}})
+        ping = json.dumps({"type": "ping"})
+        watch = json.dumps({"type": "user_event", "data": {"message": {
+            "name": "tracking.user.watch.livestream",
+            "channel_id": channel_id,
+            "livestream_id": int(livestream_id),
+        }}})
 
-        extra_headers = {k: v for k, v in self.headers.items() if k.lower() != "host"}
+        extra_headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "user-agent")}
         try:
             async with websockets.connect(
                 ws_url,
                 additional_headers=extra_headers,
+                user_agent_header=self.headers.get("User-Agent"),
                 ping_interval=20,
                 ping_timeout=10,
                 close_timeout=5,
             ) as ws:
-                # 发送握手
-                await ws.send(json.dumps({"type": "channel_handshake", "data": {"message": {"channelId": channel_id}}}))
-
-                # 连接后立即发送 user_event
-                await ws.send(json.dumps({
-                    "type": "user_event",
-                    "data": {"message": {
-                        "name": "tracking.user.watch.livestream",
-                        "channel_id": channel_id,
-                        "livestream_id": int(livestream_id),
-                    }},
-                }))
-
-                counter = 0
-                last_user_event = time.time()
+                await ws.send(handshake)
+                await ws.send(ping)
+                await ws.send(watch)
+                t_handshake = t_ping = t_watch = time.time()
 
                 while not (state.stop_signal or state.switch_signal):
-                    counter += 1
-
-                    # 交替发送 ping 和 handshake（模仿 kickautodrops）
-                    if counter % 2 == 0:
-                        await ws.send(json.dumps({"type": "ping"}))
-                    else:
-                        await ws.send(json.dumps({
-                            "type": "channel_handshake",
-                            "data": {"message": {"channelId": channel_id}},
-                        }))
-
                     try:
                         await asyncio.wait_for(ws.recv(), timeout=2)
                     except asyncio.TimeoutError:
@@ -213,40 +267,17 @@ class KickClient:
                     except Exception:
                         logger.warning("WS connection lost, reconnecting...")
                         break
-
-                    # 每 60 秒发送一次 user_event（关键改动！原来是 5 分钟）
                     now = time.time()
-                    if now - last_user_event >= 60:
-                        await ws.send(json.dumps({
-                            "type": "user_event",
-                            "data": {"message": {
-                                "name": "tracking.user.watch.livestream",
-                                "channel_id": channel_id,
-                                "livestream_id": int(livestream_id),
-                            }},
-                        }))
+                    if now - t_handshake >= HANDSHAKE_EVERY:
+                        await ws.send(handshake)
+                        t_handshake = now
+                    if now - t_ping >= PING_EVERY:
+                        await ws.send(ping)
+                        t_ping = now
+                    if now - t_watch >= interval:
+                        await ws.send(watch)
+                        t_watch = now
                         logger.info(f"Sent user_event for {username}")
-                        last_user_event = now
-
-                    # 精确控制 user_event 间隔为 60 秒
-                    # 计算下一次 user_event 的时间
-                    time_since_last = time.time() - last_user_event
-                    if time_since_last < 60:
-                        # 等待剩余时间
-                        wait_time = 60 - time_since_last
-                        # 在等待期间继续发送 ping/handshake
-                        while wait_time > 0:
-                            chunk = min(wait_time, 10)  # 每次最多等 10 秒
-                            await asyncio.sleep(chunk)
-                            wait_time -= chunk
-                            if state.stop_signal or state.switch_signal:
-                                break
-                            # 如果快到 60 秒了，跳出循环发送 user_event
-                            if wait_time <= 2:
-                                break
-                    else:
-                        # 已经超过 60 秒，短暂延迟后继续
-                        await asyncio.sleep(2)
 
                 if state.stop_signal:
                     logger.info("Stop signal received, disconnecting WS...")

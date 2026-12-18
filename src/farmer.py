@@ -5,8 +5,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-import http.client
-import ssl
+import threading
 import concurrent.futures
 
 from src.state import state
@@ -21,8 +20,6 @@ SETTINGS_FILE = str(config.DATA_DIR / "settings.json")
 # Thread pool for offloading sync HTTP calls from the async event loop
 _executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="http_worker")
 
-# SSL context for HTTPS connections (uses system defaults with proper verification)
-_ssl_ctx = ssl.create_default_context()
 
 
 async def _run_sync(func, *args, **kwargs):
@@ -34,6 +31,9 @@ async def _run_sync(func, *args, **kwargs):
 # Use shared cookie loading from src.cookies
 load_cookies = load_session_token
 
+# How long cached Kick data is reused (Kick counts watch time every ~2 minutes).
+CAMPAIGNS_TTL = 600
+PROGRESS_TTL = 170
 # How long to wait before checking again when there is nothing to farm.
 IDLE_RETRY_SECONDS = 300
 # How often to re-check the stream we are watching (offline? better game available?).
@@ -104,51 +104,48 @@ def _describe_priority(games, mode):
     return listed + (" (only these)" if mode == "only" else " (then any other game)")
 
 
-def _get_progress(cookies, client):
-    """Fetch progress data and return campaign-level completion info."""
-    token = cookies.get("session_token")
-    if not token:
-        return {}
-    try:
-        headers = {
-            'Authorization': f'Bearer {token}',
-            'Accept': 'application/json',
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+def _progress_map(progress_list):
+    """Turn Kick's drops/progress list into {campaign_id: {...}} for completion checks."""
+    result = {}
+    for item in progress_list or []:
+        cid = str(item.get("campaign_id") or item.get("id", ""))
+        progress_units = item.get("progress_units", 0)
+        rewards_done = {}
+        for r in item.get("rewards", []):
+            rid = r.get("reward_id") or r.get("id", "")
+            claimed = r.get("claimed", False)
+            required = r.get("required_units", 0)
+            r_progress = r.get("progress", 0)
+            complete = claimed or (required > 0 and r_progress >= required)
+            rewards_done[rid] = {"claimed": claimed, "required": required, "progress": r_progress, "complete": complete}
+        result[cid] = {
+            "progress_units": progress_units,
+            "rewards": rewards_done,
+            "all_complete": all(rd["complete"] for rd in rewards_done.values()) if rewards_done else False,
         }
-        data = client._request(
-            "https://web.kick.com/api/v1/drops/progress",
-            extra_headers=headers,
-        )
-        if not data:
-            return {}
-        progress_list = data if isinstance(data, list) else data.get("data", [])
-        result = {}
-        for item in progress_list:
-            cid = str(item.get("campaign_id") or item.get("id", ""))
-            progress_units = item.get("progress_units", 0)
-            rewards_done = {}
-            for r in item.get("rewards", []):
-                rid = r.get("reward_id") or r.get("id", "")
-                claimed = r.get("claimed", False)
-                required = r.get("required_units", 0)
-                # Use per-reward progress if available, otherwise fall back to campaign-level
-                r_progress = r.get("progress", 0)
-                complete = claimed or (required > 0 and r_progress >= required)
-                rewards_done[rid] = {
-                    "claimed": claimed,
-                    "required": required,
-                    "progress": r_progress,
-                    "complete": complete,
-                }
-            result[cid] = {
-                "progress_units": progress_units,
-                "rewards": rewards_done,
-                "all_complete": all(rd["complete"] for rd in rewards_done.values()) if rewards_done else False,
-            }
-        return result
-    except Exception as e:
-        logger.debug(f"Progress fetch error: {e}")
-        return {}
+    return result
+
+
+def _parse_time(value):
+    if value:
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            pass
+    return None
+
+
+def _is_running_now(campaign, now=None):
+    """Active campaigns, plus 'upcoming' ones whose start time has passed
+    (the cached list may be a few minutes old)."""
+    status = campaign.get("status")
+    if status == "active":
+        return True
+    if status == "upcoming":
+        now = now or datetime.now(timezone.utc)
+        start, end = _parse_time(campaign.get("starts_at")), _parse_time(campaign.get("ends_at"))
+        return bool(start and start <= now and (end is None or now < end))
+    return False
 
 
 def _is_reward_done(reward, campaign_id, progress_data):
@@ -222,41 +219,19 @@ def _classify_campaigns(campaigns, progress_data=None):
     return specific, general
 
 
-def _post_request(url, headers, body, timeout=10):
-    """Make a POST request using http.client."""
-    from urllib.parse import urlparse
-    parsed = urlparse(url)
-    path = parsed.path + ("?" + parsed.query if parsed.query else "")
-    
-    conn = None
-    try:
-        conn = http.client.HTTPSConnection(parsed.hostname, context=_ssl_ctx, timeout=timeout)
-        conn.request("POST", path, body=body, headers=headers)
-        resp = conn.getresponse()
-        resp_body = resp.read()
-        if resp.status == 200:
-            return json.loads(resp_body)
-        else:
-            logger.warning(f"POST {url} returned {resp.status}: {resp_body[:200]}")
-            return None
-    except Exception as e:
-        logger.error(f"POST request failed: {e}")
-        return None
-    finally:
-        if conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-
 class Farmer:
     def __init__(self):
         self.client = KickClient()
         self.is_running = False
         self._run_lock = asyncio.Lock()  # Prevent double-start race condition
         self._last_claim_check = 0
-        self._claim_check_interval = 30
+        # Kick counts watch time every ~2 minutes, so checking every 3 minutes is enough
+        self._claim_check_interval = 180
+        # Shared cache of Kick drop data (used by the farmer and the web UI)
+        self._data_lock = threading.Lock()
+        self._campaigns_cache = (0.0, None)
+        self._progress_cache = (0.0, None)
+        self._last_forced = 0.0
         self._claim_fail_cooldown = 300  # 5 minutes cooldown after failure
         self._claim_failed_file = config.DATA_DIR / "claim_failed.json"
         self._claim_failed_rewards = self._load_claim_failures()
@@ -341,12 +316,61 @@ class Farmer:
             except asyncio.CancelledError:
                 pass
 
+    # ── Kick drop data with a shared cache ───────────────────────
+    def _auth_headers(self, token):
+        return {"Authorization": f"Bearer {token}"}
+
+    def fetch_campaigns_raw(self, token, force=False):
+        """All drop campaigns (raw Kick objects), cached for CAMPAIGNS_TTL."""
+        with self._data_lock:
+            at, data = self._campaigns_cache
+            if data is not None and not force and time.time() - at < CAMPAIGNS_TTL:
+                return data
+        raw = self.client._request("https://web.kick.com/api/v1/drops/campaigns",
+                                   extra_headers=self._auth_headers(token))
+        if raw is None:
+            with self._data_lock:
+                return self._campaigns_cache[1] or []
+        data = raw if isinstance(raw, list) else (raw.get("data") or raw.get("campaigns") or [])
+        with self._data_lock:
+            self._campaigns_cache = (time.time(), data)
+        return data
+
+    def fetch_progress_raw(self, token, force=False):
+        """Drop progress list (raw Kick objects), cached for PROGRESS_TTL."""
+        with self._data_lock:
+            at, data = self._progress_cache
+            if data is not None and not force and time.time() - at < PROGRESS_TTL:
+                return data
+        raw = self.client._request("https://web.kick.com/api/v1/drops/progress",
+                                   extra_headers=self._auth_headers(token))
+        if raw is None:
+            with self._data_lock:
+                return self._progress_cache[1] or []
+        data = raw if isinstance(raw, list) else (raw.get("data") or raw.get("campaigns") or [])
+        with self._data_lock:
+            self._progress_cache = (time.time(), data)
+        return data
+
+    def allow_forced_refresh(self):
+        """Refresh button: at most one forced reload from Kick per 30 s."""
+        with self._data_lock:
+            if time.time() - self._last_forced < 30:
+                return False
+            self._last_forced = time.time()
+            return True
+
+    def invalidate_progress(self):
+        with self._data_lock:
+            self._progress_cache = (0.0, self._progress_cache[1])
+
     async def _work_campaigns(self, cookies):
         """Active campaigns that still have unclaimed rewards, plus progress data."""
         campaigns = await self._get_campaigns(cookies)
         if not campaigns:
             return [], {}
-        progress_data = await _run_sync(_get_progress, cookies, self.client)
+        token = cookies.get("session_token")
+        progress_data = _progress_map(await _run_sync(self.fetch_progress_raw, token))
         with_work = []
         for c in campaigns:
             cid = str(c.get("id", ""))
@@ -520,17 +544,9 @@ class Farmer:
 
     async def _get_campaigns(self, cookies):
         try:
-            data = await _run_sync(
-                self.client._request,
-                "https://web.kick.com/api/v1/drops/campaigns",
-                extra_headers={"Authorization": f"Bearer {cookies.get('session_token')}"},
-            )
-            if not data:
-                return []
-            active = [c for c in data.get("data", []) if c.get("status") == "active"]
-            if not active and data.get("data"):
-                logger.info(f"No active campaigns ({len(data['data'])} total, all expired/upcoming)")
-            return active
+            data = await _run_sync(self.fetch_campaigns_raw, cookies.get("session_token"))
+            now = datetime.now(timezone.utc)
+            return [c for c in data if _is_running_now(c, now)]
         except Exception as e:
             logger.error(f"Failed to fetch campaigns: {e}")
         return []
@@ -645,97 +661,45 @@ class Farmer:
         state.set_streamer(None)
 
     async def _try_claim_rewards(self, cookies):
-        """Check progress and auto-claim completed rewards."""
-        # Check if auto-claim is enabled (uses cached settings)
+        """Check progress and claim finished rewards."""
         settings = self._get_settings()
         if not settings.get("auto_claim", True):
             return
-
         token = cookies.get("session_token")
         if not token:
             return
-
         try:
-            headers = {
-                'Authorization': f'Bearer {token}',
-                'Accept': 'application/json',
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Origin': 'https://kick.com',
-                'Referer': 'https://kick.com/',
-            }
-
-            # Fetch progress
-            data = await _run_sync(
-                self.client._request,
-                "https://web.kick.com/api/v1/drops/progress",
-                extra_headers=headers,
-            )
-
-            if not data:
-                return
-
-            progress_list = data if isinstance(data, list) else data.get("data", [])
-
+            progress_list = await _run_sync(self.fetch_progress_raw, token, True)
+            claimed_any = False
             for item in progress_list:
                 campaign_id = item.get("campaign_id") or item.get("id")
                 campaign_progress = item.get("progress_units", 0)
-
-                for r in item.get("rewards", []):
+                rewards = item.get("rewards", [])
+                for r in rewards:
                     reward_id = r.get("reward_id") or r.get("id")
-                    claimed = r.get("claimed", False)
-
-                    # Use per-reward progress (preferred) or campaign-level progress_units as fallback
-                    required = r.get('required_units', 0)
+                    required = r.get("required_units", 0)
                     r_progress = r.get("progress")
-                    # Only fallback to campaign progress if per-reward progress is not available
-                    if r_progress is None:
-                        r_progress = campaign_progress
+                    r_progress = campaign_progress if r_progress is None else int(r_progress)
+                    if r.get("claimed") or not (required > 0 and r_progress >= required) or not (reward_id and campaign_id):
+                        continue
+                    last_fail = self._claim_failed_rewards.get(reward_id)
+                    if last_fail and time.time() - last_fail < self._claim_fail_cooldown:
+                        continue
+                    status, _ = await _run_sync(
+                        self.client.post_json, "https://web.kick.com/api/v1/drops/claim",
+                        {"campaign_id": campaign_id, "reward_id": reward_id}, self._auth_headers(token))
+                    if status == 200:
+                        r["claimed"] = True
+                        claimed_any = True
+                        state.log("✓ Claimed a reward!")
+                        self._clear_claim_failure(reward_id)
                     else:
-                        r_progress = int(r_progress)
-                    if required > 0 and r_progress >= required and not claimed and reward_id and campaign_id:
-                        # Check cooldown after failure
-                        now = time.time()
-                        if reward_id in self._claim_failed_rewards:
-                            last_fail = self._claim_failed_rewards[reward_id]
-                            if now - last_fail < self._claim_fail_cooldown:
-                                continue  # Skip, still in cooldown
-
-                        state.log(f"Auto-claiming reward {(reward_id or '')[:16]}...")
-                        try:
-                            # Use direct POST request for claiming
-                            claim_headers = {
-                                **headers,
-                                'Content-Type': 'application/json',
-                            }
-                            claim_body = json.dumps({
-                                "campaign_id": campaign_id,
-                                "reward_id": reward_id,
-                            })
-                            claim_data = await _run_sync(
-                                _post_request,
-                                "https://web.kick.com/api/v1/drops/claim",
-                                headers=claim_headers,
-                                body=claim_body,
-                            )
-                            if claim_data:
-                                state.log(f"✓ Claimed reward successfully!")
-                                self._clear_claim_failure(reward_id)
-                                # 领取成功后，检查是否所有奖励都已完成
-                                # 如果是，停止当前直播，切换到下一个活动
-                                all_claimed = all(
-                                    r.get("claimed", False) or 
-                                    (r.get("required_units", 0) > 0 and (r.get("progress", 0) or campaign_progress) >= r.get("required_units", 0))
-                                    for r in item.get("rewards", [])
-                                )
-                                if all_claimed:
-                                    state.request_switch("all rewards of this campaign claimed")
-                            else:
-                                state.log(f"✗ Claim failed")
-                                self._save_claim_failure(reward_id)
-                        except Exception as e:
-                            logger.error(f"Claim error: {e}")
-                            self._save_claim_failure(reward_id)
-
+                        state.log(f"✗ Claim failed (HTTP {status or 'no response'}), will retry later")
+                        self._save_claim_failure(reward_id)
+                if rewards and all(r.get("claimed") for r in rewards) and claimed_any:
+                    state.request_switch("all rewards of this campaign claimed")
+            if claimed_any:
+                self.invalidate_progress()
         except Exception as e:
             logger.debug(f"Claim check error: {e}")
 

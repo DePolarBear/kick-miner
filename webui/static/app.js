@@ -288,7 +288,7 @@ function renderProgress() {
 }
 
 // ==================== inventory ====================
-async function loadCampaigns() {
+async function loadCampaigns(fresh = false) {
     if (ui.status && !ui.status.authenticated) {
         ui.campaigns = [];
         renderInventory();
@@ -296,7 +296,7 @@ async function loadCampaigns() {
         return 0;
     }
     try {
-        const d = await api('/api/campaigns');
+        const d = await api('/api/campaigns' + (fresh ? '?fresh=1' : ''));
         ui.campaigns = d.campaigns || [];
         $('inv-updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
         renderInventory();
@@ -399,7 +399,7 @@ function rewardTile(c, r) {
 $('btn-refresh').addEventListener('click', (e) => withBusy(e.currentTarget, async () => {
     if (!ui.status?.authenticated) throw new Error('Log in first - Main tab > Import cookies');
     await api('/api/refresh', {});
-    const n = await loadCampaigns();
+    const n = await loadCampaigns(true);
     setTimeout(loadStatus, 1500);
     return n;
 }, (n) => `Campaigns refreshed (${n}) - the miner is checking again`));

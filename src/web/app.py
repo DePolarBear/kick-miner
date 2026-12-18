@@ -11,13 +11,13 @@ from datetime import datetime, timezone
 from flask import Flask, jsonify, request, render_template, Response
 
 from src.state import state
-from src.farmer import farmer, _classify_campaigns
+from src.farmer import farmer, _classify_campaigns, _is_running_now
 from src import config
 from src.cookies import get_token_string, cookies_exist
 from src.client import BASE_HEADERS
 
 SETTINGS_FILE = str(config.DATA_DIR / "settings.json")
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 # Same browser User-Agent as the miner itself, so inventory requests don't stand out
 BROWSER_USER_AGENT = BASE_HEADERS["User-Agent"]
 
@@ -68,35 +68,6 @@ _ssl_ctx = ssl.create_default_context()
 # Backward-compatible aliases
 _cookies_exist = cookies_exist
 _read_session_token = get_token_string
-
-
-def _kick_api(method, path, token, body=None):
-    conn = None
-    try:
-        conn = http.client.HTTPSConnection("web.kick.com", context=_ssl_ctx, timeout=10)
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-            "User-Agent": BROWSER_USER_AGENT,
-        }
-        if body:
-            headers["Content-Type"] = "application/json"
-            conn.request(method, path, body=json.dumps(body), headers=headers)
-        else:
-            conn.request(method, path, headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read().decode("utf-8", errors="replace")
-        try:
-            data = json.loads(raw)
-        except Exception:
-            data = {"error": "Unexpected response format from upstream API"}
-        return resp.status, data
-    finally:
-        if conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
 
 
 # ── Kick images ──────────────────────────────────────────────────
@@ -461,16 +432,14 @@ def create_app():
         if not token:
             return jsonify({"error": "Not logged in - import your Kick cookies first (Main tab)"}), 401
 
+        # Served from the miner's shared cache; ?fresh=1 (Refresh button) reloads
+        # from Kick, at most once every 30 s.
+        force = request.args.get("fresh") == "1" and farmer.allow_forced_refresh()
         try:
-            c_status, c_data = _kick_api("GET", "/api/v1/drops/campaigns", token)
-            p_status, p_data = _kick_api("GET", "/api/v1/drops/progress", token)
+            c_data = farmer.fetch_campaigns_raw(token, force=force)
+            p_data = farmer.fetch_progress_raw(token, force=force)
         except Exception as e:
-            return jsonify({"error": str(e)}), 502
-
-        if c_status != 200:
-            return jsonify({"error": "campaigns fetch failed", "status": c_status}), c_status
-        if p_status != 200:
-            return jsonify({"error": "progress fetch failed", "status": p_status}), p_status
+            return jsonify({"error": f"Kick request failed: {e}"}), 502
 
         # Progress map
         progress_map = {}
@@ -508,7 +477,8 @@ def create_app():
             claimed_count = sum(1 for r in rewards if r["claimed"])
 
             merged.append({
-                "id": cid, "name": camp.get("name", ""), "status": camp.get("status", ""),
+                "id": cid, "name": camp.get("name", ""),
+                "status": "active" if _is_running_now(camp) else camp.get("status", ""),
                 "category": {"image_url": _abs_kick_image(cat.get("image_url") or cat.get("image") or cat.get("banner")),
                              "name": cat.get("name", "")},
                 "organization": {"name": org.get("name", ""), "logo_url": org.get("logo_url", org.get("logo", ""))},
@@ -531,19 +501,21 @@ def create_app():
     def api_claim():
         token = _read_session_token()
         if not token:
-            return jsonify({"error": "No session_token found"}), 401
-        data = request.get_json(force=True)
+            return jsonify({"error": "Not logged in"}), 401
+        data = request.get_json(force=True, silent=True) or {}
         campaign_id = data.get("campaign_id")
         reward_id = data.get("reward_id")
         if not campaign_id or not reward_id:
             return jsonify({"error": "campaign_id and reward_id required"}), 400
-        try:
-            status, resp = _kick_api("POST", "/api/v1/drops/claim", token, {"campaign_id": campaign_id, "reward_id": reward_id})
-        except Exception as e:
-            return jsonify({"error": str(e)}), 502
+        status, resp = farmer.client.post_json(
+            "https://web.kick.com/api/v1/drops/claim",
+            {"campaign_id": campaign_id, "reward_id": reward_id},
+            {"Authorization": f"Bearer {token}"})
+        farmer.invalidate_progress()
         if status == 200:
-            return jsonify({"ok": True, "response": resp})
-        return jsonify({"error": "claim failed", "status": status, "response": resp}), status
+            state.log("✓ Claimed a reward (manual)")
+            return jsonify({"ok": True})
+        return jsonify({"error": f"Kick refused the claim (HTTP {status or 'no response'})"}), 502
 
     @app.route("/api/image_proxy")
     def api_image_proxy():
