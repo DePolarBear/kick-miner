@@ -17,7 +17,7 @@ from src.cookies import get_token_string, cookies_exist
 from src.client import BASE_HEADERS
 
 SETTINGS_FILE = str(config.DATA_DIR / "settings.json")
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 # Same browser User-Agent as the miner itself, so inventory requests don't stand out
 BROWSER_USER_AGENT = BASE_HEADERS["User-Agent"]
 
@@ -289,6 +289,7 @@ def create_app():
                 "campaign_id": state.current_campaign_id,
                 "game": state.current_game,
                 "channel_type": state.channel_type,
+                "last_check": state.last_check,
             },
             "channels": state.get_channels(),
             "priorities": state.get_priorities(),

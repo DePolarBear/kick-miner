@@ -35,6 +35,7 @@ class AppState:
         # username -> {"live", "game", "viewers", "campaign", "checked"}
         self.channels = {}
         self._manual_target = None
+        self.last_check = None
         self._wake_event = threading.Event()
         self.logs = []
         self.priorities = []
@@ -72,6 +73,10 @@ class AppState:
             self.current_game = game
             self.channel_type = channel_type
         self._schedule_save()
+
+    def mark_checked(self):
+        """Remember when the farmer last re-checked campaigns (shown in the UI)."""
+        self.last_check = time.time()
 
     # ── Channel table shown in the UI ─────────────────────────────
     def update_channel(self, username, **fields):

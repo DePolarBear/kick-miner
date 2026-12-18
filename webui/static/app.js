@@ -158,9 +158,11 @@ function renderStatus() {
     chip.className = 'status-chip ' + ({ Farming: 'farming', Waiting: 'waiting' }[action] || 'stopped');
 
     $('farmer-status').textContent = action === 'Farming' ? 'Mining' : action === 'Waiting' ? 'Waiting for drops' : 'Stopped';
-    $('farmer-detail').textContent = f.current_streamer
+    const checked = f.last_check && f.status === 'RUNNING'
+        ? ` · last check ${new Date(f.last_check * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })}` : '';
+    $('farmer-detail').textContent = (f.current_streamer
         ? `Watching ${f.current_streamer}${f.game ? ' · ' + f.game : ''}${f.channel_type === 'Manual' ? ' · manual switch' : ''}`
-        : (f.status === 'RUNNING' ? 'Looking for a stream with drops for your games...' : 'Press Start to begin mining.');
+        : (f.status === 'RUNNING' ? 'Waiting - no drops to earn right now for your games' : 'Press Start to begin mining.')) + checked;
     $('btn-start').disabled = f.status === 'RUNNING';
     $('btn-stop').disabled = f.status !== 'RUNNING';
 

@@ -36,8 +36,8 @@ CAMPAIGNS_TTL = 600
 PROGRESS_TTL = 170
 # How long to wait before checking again when there is nothing to farm.
 IDLE_RETRY_SECONDS = 300
-# How often to re-check the stream we are watching (offline? better game available?).
-MONITOR_INTERVAL_SECONDS = 300
+# How often to re-check the stream we are watching (campaign finished? offline? better game?).
+MONITOR_INTERVAL_SECONDS = 180
 
 
 def _norm_game(name):
@@ -139,12 +139,14 @@ def _is_running_now(campaign, now=None):
     """Active campaigns, plus 'upcoming' ones whose start time has passed
     (the cached list may be a few minutes old)."""
     status = campaign.get("status")
+    now = now or datetime.now(timezone.utc)
+    start, end = _parse_time(campaign.get("starts_at")), _parse_time(campaign.get("ends_at"))
+    if end is not None and now >= end:
+        return False
     if status == "active":
         return True
     if status == "upcoming":
-        now = now or datetime.now(timezone.utc)
-        start, end = _parse_time(campaign.get("starts_at")), _parse_time(campaign.get("ends_at"))
-        return bool(start and start <= now and (end is None or now < end))
+        return bool(start and start <= now)
     return False
 
 
@@ -290,8 +292,12 @@ class Farmer:
             except Exception as e:
                 logger.debug(f"Claim checker error: {e}")
 
-    async def _idle(self, message):
-        """Log why we are waiting (only when the reason changes) and wait."""
+    async def _idle(self, message, cookies=None):
+        """Claim anything finished, log why we are waiting (only when the reason
+        changes) and wait."""
+        if cookies:
+            await self._try_claim_rewards(cookies)
+        state.mark_checked()
         if message != self._last_idle_message:
             state.log(message)
             self._last_idle_message = message
@@ -470,17 +476,18 @@ class Farmer:
 
                     active_with_work, progress_data = await self._work_campaigns(cookies)
                     if not active_with_work:
-                        await self._idle(f"No active campaigns with unclaimed rewards. Checking every {IDLE_RETRY_SECONDS // 60} min...")
+                        await self._idle(f"No active campaigns with unclaimed rewards. Checking every {IDLE_RETRY_SECONDS // 60} min...", cookies)
                         continue
 
+                    state.mark_checked()
                     groups = _group_by_game_priority(active_with_work, games, mode)
                     if not groups:
-                        await self._idle(f"No active campaigns for {', '.join(games)}. Checking every {IDLE_RETRY_SECONDS // 60} min...")
+                        await self._idle(f"No active campaigns for {', '.join(games)}. Checking every {IDLE_RETRY_SECONDS // 60} min...", cookies)
                         continue
 
                     target = await self._pick_target(groups, cookies, progress_data, games, mode)
                     if not target:
-                        await self._idle(f"No suitable live streams right now. Checking every {IDLE_RETRY_SECONDS // 60} min...")
+                        await self._idle(f"No suitable live streams right now. Checking every {IDLE_RETRY_SECONDS // 60} min...", cookies)
                         continue
 
                     await self._farm_with_helpers(target, cookies)
@@ -499,48 +506,71 @@ class Farmer:
             state.log("Farmer stopped.")
 
     async def _monitor_target(self, target, cookies):
-        """While watching: leave the stream when it goes offline, switches to a game
-        we don't want, or when a stream for a higher-priority game is available."""
+        """While watching, every few minutes: leave the stream when there is nothing
+        left to earn in its campaign, when it goes offline or switches to a game we
+        don't want, or when a stream for a higher-priority game is available.
+        One failed check never stops the following ones."""
         username = target["username"]
-        try:
-            while self.is_running and not (state.stop_signal or state.switch_signal):
-                await asyncio.sleep(MONITOR_INTERVAL_SECONDS)
-                if state.stop_signal or state.switch_signal:
-                    return
+        failures = 0
+        while self.is_running and not (state.stop_signal or state.switch_signal):
+            await asyncio.sleep(MONITOR_INTERVAL_SECONDS)
+            if state.stop_signal or state.switch_signal:
+                return
+            try:
+                reason = await self._monitor_check(target, cookies)
+                failures = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                failures += 1
+                logger.warning(f"Check of {username} failed: {e}")
+                if failures == 3:
+                    state.log(f"Checks of {username} keep failing ({e}), will keep trying")
+                continue
+            state.mark_checked()
+            if reason:
+                state.request_switch(reason)
+                return
 
-                games, mode = _priority_settings(self._get_settings())
-                manual = target.get("manual", False)
+    async def _monitor_check(self, target, cookies):
+        """One monitor round. Returns a reason to switch, or None to keep watching."""
+        username = target["username"]
+        games, mode = _priority_settings(self._get_settings())
+        manual = target.get("manual", False)
 
-                if not manual and target.get("priority") and target["priority"] != _priority_snapshot(games, mode):
-                    state.request_switch("game priority changed")
-                    return
+        if not manual and target.get("priority") and target["priority"] != _priority_snapshot(games, mode):
+            return "game priority changed"
 
-                info = await _run_sync(self.client.get_channel_info, username)
-                if info is not None:
-                    state.update_channel(username, live=bool(info.get("livestream_id")),
-                                         game=info.get("category"), viewers=info.get("viewers"))
-                    if not info.get("livestream_id"):
-                        state.request_switch(f"{username} went offline")
-                        return
-                    if manual:
-                        continue
-                    category = _norm_game(info.get("category"))
-                    if games and mode == "only" and category and category not in {_norm_game(g) for g in games}:
-                        state.request_switch(f"{username} is no longer streaming a game from your list")
-                        return
+        info = await _run_sync(self.client.get_channel_info, username)
+        if info is not None:
+            state.update_channel(username, live=bool(info.get("livestream_id")),
+                                 game=info.get("category"), viewers=info.get("viewers"))
+            if not info.get("livestream_id"):
+                return f"{username} went offline"
+        if manual:
+            return None  # the user picked this channel; only leave when it ends
+        if info is not None:
+            category = _norm_game(info.get("category"))
+            if games and mode == "only" and category and category not in {_norm_game(g) for g in games}:
+                return f"{username} is no longer streaming a game from your list"
 
-                rank = target.get("game_rank", 0)
-                if rank > 0 and games:
-                    work, progress = await self._work_campaigns(cookies)
-                    groups = _group_by_game_priority(work, games, mode)
-                    better = await self._pick_target(groups, cookies, progress, games, mode, max_rank=rank, quiet=True)
-                    if better:
-                        state.request_switch(f"{better['game_label']} is available (higher priority)")
-                        return
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.debug(f"Monitor error: {e}")
+        work, progress = await self._work_campaigns(cookies)
+        campaign_id = target.get("campaign_id")
+        if campaign_id is not None:
+            if not any(str(c.get("id")) == str(campaign_id) for c in work):
+                await self._try_claim_rewards(cookies)  # claim whatever is finished before leaving
+                return f"nothing left to earn in {target.get('campaign_name') or 'this campaign'}"
+        elif not _group_by_game_priority(work, games, mode):
+            await self._try_claim_rewards(cookies)
+            return "no drops left for your games"
+
+        rank = target.get("game_rank", 0)
+        if rank > 0 and games:
+            groups = _group_by_game_priority(work, games, mode)
+            better = await self._pick_target(groups, cookies, progress, games, mode, max_rank=rank, quiet=True)
+            if better:
+                return f"{better['game_label']} is available (higher priority)"
+        return None
 
     async def _get_campaigns(self, cookies):
         try:
@@ -688,7 +718,7 @@ class Farmer:
                     status, _ = await _run_sync(
                         self.client.post_json, "https://web.kick.com/api/v1/drops/claim",
                         {"campaign_id": campaign_id, "reward_id": reward_id}, self._auth_headers(token))
-                    if status == 200:
+                    if status and 200 <= status < 300:
                         r["claimed"] = True
                         claimed_any = True
                         state.log("✓ Claimed a reward!")
@@ -700,8 +730,10 @@ class Farmer:
                     state.request_switch("all rewards of this campaign claimed")
             if claimed_any:
                 self.invalidate_progress()
+            return claimed_any
         except Exception as e:
-            logger.debug(f"Claim check error: {e}")
+            logger.warning(f"Claim check error: {e}")
+        return False
 
 
 farmer = Farmer()

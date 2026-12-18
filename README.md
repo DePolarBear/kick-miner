@@ -15,9 +15,11 @@ Based on [kick-miner-pro](https://github.com/Ab-code520/kick-miner-pro) by Ab-co
 - **Game priority list** - farm only the games you want, top to bottom
   (e.g. `Rust > Return Of The King`), or "list first, then any game".
 - Streamer-specific (team) drops are preferred; general drops use any live stream of the game.
-- Leaves a stream when it goes offline or switches to a game you did not pick, and moves
-  to a higher-priority game as soon as one is available (checked every 5 minutes).
-- Automatic claiming, then moves on to the next campaign.
+- Leaves a stream when its campaign has nothing left to earn, when it goes offline or
+  switches to a game you did not pick, and moves to a higher-priority game as soon as one
+  is available (checked every 3 minutes; the time of the last check is shown in Status).
+- Automatic claiming, then moves on to the next campaign. While waiting for new campaigns
+  it checks every 5 minutes and claims finished drops that were not claimed yet.
 - Inventory view with progress of every campaign.
 - Web UI in the style of Twitch Drops Miner: status, campaign progress, log, channel
   table with manual **Switch**, priority channels, cookie import from the browser.
